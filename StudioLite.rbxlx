@@ -1,0 +1,2420 @@
+<?xml version="1.0" encoding="utf-8"?>
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+<Meta name="ExplicitAutoJoints">true</Meta>
+<Item class="Workspace" referent="RBX1"><Properties><string name="Name">Workspace</string></Properties>
+<Item class="Terrain" referent="RBX2"><Properties><string name="Name">Terrain</string></Properties></Item>
+<Item class="Part" referent="RBX3"><Properties><string name="Name">Baseplate</string><bool name="Anchored">true</bool><CoordinateFrame name="CFrame"><X>0</X><Y>-0.5</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame><Color3uint8 name="Color3uint8">4284454485</Color3uint8><token name="Material">256</token><Vector3 name="size"><X>512</X><Y>1</Y><Z>512</Z></Vector3><bool name="Locked">true</bool></Properties></Item>
+<Item class="Folder" referent="RBX4"><Properties><string name="Name">Project</string></Properties></Item>
+</Item>
+<Item class="Players" referent="RBX5"><Properties><string name="Name">Players</string><bool name="CharacterAutoLoads">false</bool></Properties></Item>
+<Item class="ReplicatedStorage" referent="RBX6"><Properties><string name="Name">ReplicatedStorage</string></Properties><Item class="RemoteFunction" referent="RBX7"><Properties><string name="Name">StudioRPC</string></Properties></Item></Item>
+<Item class="ServerScriptService" referent="RBX8"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script" referent="RBX9"><Properties><string name="Name">StudioLiteServer</string><ProtectedString name="Source"><![CDATA[-- STUDIO LITE :: servidor (criação/edição de objetos, terreno, projetos, desfazer/refazer)
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local DSS = game:GetService("DataStoreService")
+local HttpService = game:GetService("HttpService")
+
+pcall(function() Players.CharacterAutoLoads = false end)
+
+local rpc = RS:WaitForChild("StudioRPC")
+local project = workspace:FindFirstChild("Project")
+if not project then
+	project = Instance.new("Folder")
+	project.Name = "Project"
+	project.Parent = workspace
+end
+local terrain = workspace.Terrain
+
+local store
+pcall(function() store = DSS:GetDataStore("StudioLiteProjects_v1") end)
+local mem = {}
+local hist = {}
+local currentName = {}
+local RGB = Color3.fromRGB
+
+local function clamp(v, a, b) return math.max(a, math.min(b, v)) end
+local function num(v, d)
+	v = tonumber(v)
+	if v == nil or v ~= v or v == math.huge or v == -math.huge then return d end
+	return v
+end
+
+local PMATS = {}
+for _, n in {"Plastic","SmoothPlastic","Wood","WoodPlanks","Brick","Cobblestone","Concrete","Metal","CorrodedMetal","DiamondPlate","Foil","Grass","Sand","Ice","Neon","Glass","Marble","Granite","Fabric","Slate","Pebble","Asphalt"} do PMATS[n] = true end
+local TM = {}
+for _, n in {"Grass","Ground","Sand","Sandstone","Rock","Basalt","Mud","Snow","Ice","Glacier","Slate","LeafyGrass","Limestone","Salt","Pavement","Water","Air","Asphalt","Cobblestone"} do TM[n] = true end
+
+-- histórico por jogador
+local function hs(plr)
+	local h = hist[plr]
+	if not h then h = {u = {}, r = {}}; hist[plr] = h end
+	return h
+end
+local function push(plr, e)
+	local h = hs(plr)
+	table.insert(h.u, e)
+	if #h.u > 100 then table.remove(h.u, 1) end
+	h.r = {}
+end
+Players.PlayerRemoving:Connect(function(p) hist[p] = nil; currentName[p] = nil end)
+
+local function valid(inst)
+	return typeof(inst) == "Instance" and inst ~= project and inst:IsDescendantOf(project)
+end
+
+---------------------------------------------------------------- construtores
+local function mkPart(parent, name, size, pos, color, mat, shape, class)
+	local p = Instance.new(class or "Part")
+	p.Name = name
+	p.Size = size
+	p.Anchored = true
+	p.Color = color or RGB(163, 162, 165)
+	p.Material = mat or Enum.Material.Plastic
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	if shape then p.Shape = shape end
+	p.Position = pos or Vector3.zero
+	p.Parent = parent
+	return p
+end
+local function model(name)
+	local m = Instance.new("Model")
+	m.Name = name
+	return m
+end
+local M = Enum.Material
+local B = {}
+B.Block = function() return mkPart(nil, "Part", Vector3.new(4, 4, 4)) end
+B.Ball = function() return mkPart(nil, "Ball", Vector3.new(4, 4, 4), nil, nil, nil, Enum.PartType.Ball) end
+B.Cylinder = function() return mkPart(nil, "Cylinder", Vector3.new(4, 4, 4), nil, nil, nil, Enum.PartType.Cylinder) end
+B.Wedge = function() return mkPart(nil, "Wedge", Vector3.new(4, 4, 4), nil, nil, nil, nil, "WedgePart") end
+B.Corner = function() return mkPart(nil, "CornerWedge", Vector3.new(4, 4, 4), nil, nil, nil, nil, "CornerWedgePart") end
+B.Floor = function() return mkPart(nil, "Floor", Vector3.new(32, 1, 32), nil, RGB(120, 120, 125), M.Concrete) end
+B.Wall = function() return mkPart(nil, "Wall", Vector3.new(16, 10, 1), nil, RGB(180, 140, 110), M.Brick) end
+B.Neon = function() return mkPart(nil, "NeonBlock", Vector3.new(4, 1, 4), nil, RGB(0, 200, 255), M.Neon) end
+B.Crate = function() return mkPart(nil, "Crate", Vector3.new(4, 4, 4), nil, RGB(160, 110, 60), M.WoodPlanks) end
+B.Stairs = function()
+	local m = model("Stairs")
+	for i = 0, 7 do
+		mkPart(m, "Step" .. i, Vector3.new(8, 1, 2), Vector3.new(0, i + 0.5, i * 2), RGB(170, 170, 175), M.Concrete)
+	end
+	return m
+end
+B.House = function()
+	local m = model("House")
+	local w = RGB(222, 205, 170)
+	mkPart(m, "Floor", Vector3.new(20, 1, 16), Vector3.new(0, 0.5, 0), RGB(110, 80, 55), M.WoodPlanks)
+	mkPart(m, "BackWall", Vector3.new(20, 10, 1), Vector3.new(0, 6, -7.5), w, M.Brick)
+	mkPart(m, "LeftWall", Vector3.new(1, 10, 14), Vector3.new(-9.5, 6, 0), w, M.Brick)
+	mkPart(m, "RightWall", Vector3.new(1, 10, 14), Vector3.new(9.5, 6, 0), w, M.Brick)
+	mkPart(m, "FrontLeft", Vector3.new(7, 10, 1), Vector3.new(-6.5, 6, 7.5), w, M.Brick)
+	mkPart(m, "FrontRight", Vector3.new(7, 10, 1), Vector3.new(6.5, 6, 7.5), w, M.Brick)
+	mkPart(m, "Lintel", Vector3.new(6, 3, 1), Vector3.new(0, 9.5, 7.5), w, M.Brick)
+	mkPart(m, "Roof", Vector3.new(22, 1, 18), Vector3.new(0, 11.5, 0), RGB(150, 50, 45), M.Slate)
+	return m
+end
+B.Tree = function()
+	local m = model("Tree")
+	mkPart(m, "Trunk", Vector3.new(2, 8, 2), Vector3.new(0, 4, 0), RGB(110, 80, 50), M.Wood)
+	mkPart(m, "Leaves1", Vector3.new(12, 12, 12), Vector3.new(0, 12, 0), RGB(70, 140, 60), M.Grass, Enum.PartType.Ball)
+	mkPart(m, "Leaves2", Vector3.new(8, 8, 8), Vector3.new(2, 17, 1), RGB(80, 155, 65), M.Grass, Enum.PartType.Ball)
+	return m
+end
+B.Tower = function()
+	local m = model("Tower")
+	mkPart(m, "Base", Vector3.new(10, 20, 10), Vector3.new(0, 10, 0), RGB(150, 140, 130), M.Brick)
+	mkPart(m, "Top", Vector3.new(13, 2, 13), Vector3.new(0, 21, 0), RGB(120, 115, 110), M.Concrete)
+	for _, sx in {-5, 5} do
+		for _, sz in {-5, 5} do
+			mkPart(m, "Merlon", Vector3.new(3, 3, 3), Vector3.new(sx, 23.5, sz), RGB(120, 115, 110), M.Concrete)
+		end
+	end
+	return m
+end
+B.Bridge = function()
+	local m = model("Bridge")
+	mkPart(m, "Deck", Vector3.new(8, 1, 28), Vector3.new(0, 0.5, 0), RGB(150, 110, 70), M.WoodPlanks)
+	mkPart(m, "RailL", Vector3.new(0.5, 3, 28), Vector3.new(-3.75, 2.5, 0), RGB(110, 80, 50), M.Wood)
+	mkPart(m, "RailR", Vector3.new(0.5, 3, 28), Vector3.new(3.75, 2.5, 0), RGB(110, 80, 50), M.Wood)
+	return m
+end
+B.Fence = function()
+	local m = model("Fence")
+	for i = -2, 2 do
+		mkPart(m, "Post", Vector3.new(0.6, 4, 0.6), Vector3.new(i * 4, 2, 0), RGB(130, 95, 60), M.Wood)
+	end
+	mkPart(m, "Rail1", Vector3.new(16, 0.5, 0.4), Vector3.new(0, 3, 0), RGB(150, 110, 70), M.Wood)
+	mkPart(m, "Rail2", Vector3.new(16, 0.5, 0.4), Vector3.new(0, 1.5, 0), RGB(150, 110, 70), M.Wood)
+	return m
+end
+B.Lamp = function()
+	local m = model("LampPost")
+	mkPart(m, "Pole", Vector3.new(0.6, 10, 0.6), Vector3.new(0, 5, 0), RGB(50, 50, 55), M.Metal)
+	mkPart(m, "Arm", Vector3.new(3, 0.5, 0.5), Vector3.new(1.3, 10, 0), RGB(50, 50, 55), M.Metal)
+	local bulb = mkPart(m, "Bulb", Vector3.new(1.2, 1.2, 1.2), Vector3.new(2.5, 9.5, 0), RGB(255, 225, 130), M.Neon, Enum.PartType.Ball)
+	local l = Instance.new("PointLight")
+	l.Range = 20; l.Brightness = 2; l.Color = RGB(255, 225, 150)
+	l.Parent = bulb
+	return m
+end
+B.Campfire = function()
+	local m = model("Campfire")
+	local base = mkPart(m, "Base", Vector3.new(4, 0.4, 4), Vector3.new(0, 0.2, 0), RGB(80, 80, 85), M.Pebble, Enum.PartType.Cylinder)
+	base.CFrame = CFrame.new(0, 0.2, 0) * CFrame.Angles(0, 0, math.rad(90))
+	for i = 0, 2 do
+		local p = mkPart(m, "Log" .. i, Vector3.new(4, 0.8, 0.8), Vector3.zero, RGB(100, 70, 40), M.Wood)
+		p.CFrame = CFrame.new(0, 0.8, 0) * CFrame.Angles(0, math.rad(i * 60), 0)
+	end
+	local fire = Instance.new("Fire")
+	fire.Parent = m:FindFirstChild("Log0")
+	local l = Instance.new("PointLight")
+	l.Range = 18; l.Brightness = 2; l.Color = RGB(255, 150, 60)
+	l.Parent = m:FindFirstChild("Log0")
+	return m
+end
+
+local TEMPL = {
+	Script = '-- Script (guardado como texto no Studio Lite; não é executado aqui)\nprint("Olá, Studio Lite!")\n',
+	LocalScript = '-- LocalScript (guardado como texto no Studio Lite; não é executado aqui)\nlocal Players = game:GetService("Players")\nprint(Players.LocalPlayer.Name)\n',
+	ModuleScript = 'local Module = {}\n\nfunction Module.hello()\n\tprint("hello")\nend\n\nreturn Module\n',
+}
+
+local function place(inst, pos)
+	if inst:IsA("BasePart") then
+		inst.CFrame = CFrame.new(pos.X, pos.Y + inst.Size.Y / 2, pos.Z)
+	elseif inst:IsA("Model") then
+		local cf, sz = inst:GetBoundingBox()
+		inst.WorldPivot = cf
+		inst:PivotTo(CFrame.new(pos.X, pos.Y + sz.Y / 2, pos.Z))
+	end
+end
+
+---------------------------------------------------------------- propriedades
+local function read(inst, k)
+	if k == "Name" then return inst.Name end
+	if k == "CFrame" then
+		if inst:IsA("BasePart") then return inst.CFrame end
+		if inst:IsA("Model") then return inst:GetPivot() end
+	elseif k == "Source" then
+		if inst:IsA("StringValue") then return inst.Value end
+	elseif inst:IsA("BasePart") then
+		if k == "Size" then return inst.Size
+		elseif k == "Color" then return inst.Color
+		elseif k == "Material" then return inst.Material.Name
+		elseif k == "Transparency" then return inst.Transparency
+		elseif k == "Anchored" then return inst.Anchored
+		elseif k == "CanCollide" then return inst.CanCollide end
+	end
+	return nil
+end
+local function clean(inst, k, v)
+	if k == "Name" then
+		if type(v) ~= "string" then return nil end
+		v = v:sub(1, 50)
+		if v == "" then return nil end
+		return v
+	elseif k == "CFrame" then
+		if typeof(v) ~= "CFrame" or not (inst:IsA("BasePart") or inst:IsA("Model")) then return nil end
+		local p = v.Position
+		if p.X ~= p.X or p.Y ~= p.Y or p.Z ~= p.Z then return nil end
+		return CFrame.new(clamp(p.X, -5000, 5000), clamp(p.Y, -5000, 5000), clamp(p.Z, -5000, 5000)) * (v - p)
+	elseif k == "Source" then
+		if type(v) ~= "string" or not inst:IsA("StringValue") then return nil end
+		return v:sub(1, 100000)
+	elseif inst:IsA("BasePart") then
+		if k == "Size" then
+			if typeof(v) ~= "Vector3" then return nil end
+			return Vector3.new(clamp(num(v.X, 1), 0.05, 2048), clamp(num(v.Y, 1), 0.05, 2048), clamp(num(v.Z, 1), 0.05, 2048))
+		elseif k == "Color" then
+			if typeof(v) ~= "Color3" then return nil end
+			return v
+		elseif k == "Material" then
+			if type(v) ~= "string" or not PMATS[v] then return nil end
+			return v
+		elseif k == "Transparency" then
+			return clamp(num(v, 0), 0, 1)
+		elseif k == "Anchored" or k == "CanCollide" then
+			if type(v) ~= "boolean" then return nil end
+			return v
+		end
+	end
+	return nil
+end
+local function write(inst, k, v)
+	if k == "Name" then inst.Name = v
+	elseif k == "CFrame" then
+		if inst:IsA("BasePart") then inst.CFrame = v else inst:PivotTo(v) end
+	elseif k == "Source" then inst.Value = v
+	elseif k == "Size" then inst.Size = v
+	elseif k == "Color" then inst.Color = v
+	elseif k == "Material" then inst.Material = Enum.Material[v]
+	else inst[k] = v end
+end
+
+---------------------------------------------------------------- serialização
+local function serialize(inst)
+	local t = {c = inst.ClassName, n = inst.Name}
+	if inst:IsA("BasePart") then
+		t.cf = {inst.CFrame:GetComponents()}
+		t.s = {inst.Size.X, inst.Size.Y, inst.Size.Z}
+		t.col = {inst.Color.R, inst.Color.G, inst.Color.B}
+		t.m = inst.Material.Name
+		t.tr = inst.Transparency
+		t.a = inst.Anchored
+		t.cc = inst.CanCollide
+		if inst.ClassName == "Part" then t.sh = inst.Shape.Name end
+	elseif inst:IsA("StringValue") and inst:GetAttribute("IsScript") then
+		t.src = inst.Value
+		t.k = inst:GetAttribute("Kind")
+	end
+	local ch = {}
+	for _, c in inst:GetChildren() do
+		if c:IsA("BasePart") or c:IsA("Model") or c:IsA("Folder") or (c:IsA("StringValue") and c:GetAttribute("IsScript")) then
+			table.insert(ch, serialize(c))
+		end
+	end
+	if #ch > 0 then t.ch = ch end
+	return t
+end
+local loadCount = 0
+local function deserialize(t, parent)
+	loadCount += 1
+	if loadCount > 5000 or type(t) ~= "table" then return end
+	local c = t.c
+	local inst
+	if c == "Part" or c == "WedgePart" or c == "CornerWedgePart" then
+		inst = Instance.new(c)
+		inst.Anchored = t.a ~= false
+		if c == "Part" and t.sh and Enum.PartType[t.sh] then inst.Shape = Enum.PartType[t.sh] end
+		if t.s then inst.Size = Vector3.new(t.s[1], t.s[2], t.s[3]) end
+		if t.col then inst.Color = Color3.new(t.col[1], t.col[2], t.col[3]) end
+		if t.m and PMATS[t.m] then inst.Material = Enum.Material[t.m] end
+		inst.Transparency = clamp(num(t.tr, 0), 0, 1)
+		inst.CanCollide = t.cc ~= false
+		inst.TopSurface = Enum.SurfaceType.Smooth
+		inst.BottomSurface = Enum.SurfaceType.Smooth
+		if t.cf and #t.cf == 12 then inst.CFrame = CFrame.new(table.unpack(t.cf)) end
+	elseif c == "Model" then
+		inst = Instance.new("Model")
+	elseif c == "Folder" then
+		inst = Instance.new("Folder")
+	elseif c == "StringValue" then
+		inst = Instance.new("StringValue")
+		inst.Value = tostring(t.src or "")
+		inst:SetAttribute("IsScript", true)
+		inst:SetAttribute("Kind", t.k or "Script")
+	else
+		return
+	end
+	inst.Name = tostring(t.n or c)
+	if t.ch then
+		for _, ct in t.ch do deserialize(ct, inst) end
+	end
+	inst.Parent = parent
+end
+
+local function clearProject()
+	for _, c in project:GetChildren() do c:Destroy() end
+	hist = {}
+end
+
+local function cleanName(n)
+	n = tostring(n or "")
+	n = (n:gsub("[^%w _%-%.%(%)]", ""))
+	n = n:sub(1, 30)
+	n = (n:gsub("^%s+", ""):gsub("%s+$", ""))
+	return n
+end
+
+local function loadAll(uid)
+	if store then
+		local ok, res = pcall(function() return store:GetAsync("U" .. uid) end)
+		if ok then
+			mem[uid] = res or {}
+			return mem[uid], true
+		end
+	end
+	mem[uid] = mem[uid] or {}
+	return mem[uid], false
+end
+local function saveAll(uid, data)
+	mem[uid] = data
+	if store then
+		local ok = pcall(function() store:SetAsync("U" .. uid, data) end)
+		return ok
+	end
+	return false
+end
+
+---------------------------------------------------------------- handlers
+local H = {}
+
+H.Create = function(plr, a)
+	local kind = a.kind
+	if type(kind) ~= "string" then return {ok = false} end
+	local pos = a.pos
+	if typeof(pos) ~= "Vector3" then pos = Vector3.zero end
+	pos = Vector3.new(clamp(num(pos.X, 0), -3000, 3000), clamp(num(pos.Y, 0), -500, 3000), clamp(num(pos.Z, 0), -3000, 3000))
+	if #project:GetDescendants() > 5000 then return {ok = false, err = "Limite de objetos atingido"} end
+	local inst
+	if B[kind] then inst = B[kind]()
+	elseif kind == "Folder" then inst = Instance.new("Folder"); inst.Name = "Folder"
+	elseif kind == "Model" then inst = Instance.new("Model"); inst.Name = "Model"
+	elseif TEMPL[kind] then
+		inst = Instance.new("StringValue")
+		inst.Name = kind
+		inst.Value = TEMPL[kind]
+		inst:SetAttribute("IsScript", true)
+		inst:SetAttribute("Kind", kind)
+	else
+		return {ok = false, err = "Objeto desconhecido"}
+	end
+	place(inst, pos)
+	inst.Parent = project
+	push(plr, {
+		undo = function() inst.Parent = nil end,
+		redo = function() inst.Parent = project end,
+	})
+	return {ok = true, inst = inst}
+end
+
+H.Set = function(plr, a)
+	local inst = a.inst
+	if not valid(inst) then return {ok = false, err = "Objeto inválido"} end
+	if type(a.props) ~= "table" then return {ok = false} end
+	local olds, news = {}, {}
+	for k, v in a.props do
+		local nv = clean(inst, k, v)
+		if nv ~= nil then
+			olds[k] = read(inst, k)
+			news[k] = nv
+		end
+	end
+	if next(news) == nil then return {ok = false, err = "Valor inválido"} end
+	local function applyAll(t) for k, v in t do write(inst, k, v) end end
+	applyAll(news)
+	push(plr, {undo = function() applyAll(olds) end, redo = function() applyAll(news) end})
+	return {ok = true}
+end
+
+H.Delete = function(plr, a)
+	local inst = a.inst
+	if not valid(inst) then return {ok = false, err = "Objeto inválido"} end
+	local par = inst.Parent
+	inst.Parent = nil
+	push(plr, {undo = function() inst.Parent = par end, redo = function() inst.Parent = nil end})
+	return {ok = true}
+end
+
+H.Duplicate = function(plr, a)
+	local inst = a.inst
+	if not valid(inst) then return {ok = false, err = "Objeto inválido"} end
+	if #project:GetDescendants() > 4500 then return {ok = false, err = "Limite de objetos atingido"} end
+	local par = inst.Parent
+	local cl = inst:Clone()
+	if cl:IsA("BasePart") then cl.CFrame = cl.CFrame + Vector3.new(cl.Size.X + 1, 0, 0)
+	elseif cl:IsA("Model") then cl:PivotTo(cl:GetPivot() + Vector3.new(6, 0, 0)) end
+	cl.Parent = par
+	push(plr, {undo = function() cl.Parent = nil end, redo = function() cl.Parent = par end})
+	return {ok = true, inst = cl}
+end
+
+H.Group = function(plr, a)
+	local inst = a.inst
+	if not valid(inst) then return {ok = false, err = "Objeto inválido"} end
+	local par = inst.Parent
+	local m = Instance.new("Model")
+	m.Name = "Model"
+	m.Parent = par
+	inst.Parent = m
+	push(plr, {
+		undo = function() inst.Parent = par; m.Parent = nil end,
+		redo = function() m.Parent = par; inst.Parent = m end,
+	})
+	return {ok = true, inst = m}
+end
+
+H.Ungroup = function(plr, a)
+	local m = a.inst
+	if not valid(m) or not m:IsA("Model") then return {ok = false, err = "Selecione um Model"} end
+	local par = m.Parent
+	local kids = m:GetChildren()
+	for _, k in kids do k.Parent = par end
+	m.Parent = nil
+	push(plr, {
+		undo = function() m.Parent = par; for _, k in kids do k.Parent = m end end,
+		redo = function() for _, k in kids do k.Parent = par end; m.Parent = nil end,
+	})
+	return {ok = true}
+end
+
+H.Reparent = function(plr, a)
+	local inst, np = a.inst, a.parent
+	if not valid(inst) then return {ok = false, err = "Objeto inválido"} end
+	if typeof(np) ~= "Instance" then return {ok = false} end
+	if np ~= project and not (valid(np) and (np:IsA("Model") or np:IsA("Folder"))) then
+		return {ok = false, err = "Destino deve ser Model ou Pasta"}
+	end
+	if np == inst or np:IsDescendantOf(inst) then return {ok = false, err = "Destino inválido"} end
+	local old = inst.Parent
+	inst.Parent = np
+	push(plr, {undo = function() inst.Parent = old end, redo = function() inst.Parent = np end})
+	return {ok = true}
+end
+
+H.Undo = function(plr)
+	local h = hs(plr)
+	local e = table.remove(h.u)
+	if not e then return {ok = false, err = "Nada para desfazer"} end
+	pcall(e.undo)
+	table.insert(h.r, e)
+	return {ok = true}
+end
+H.Redo = function(plr)
+	local h = hs(plr)
+	local e = table.remove(h.r)
+	if not e then return {ok = false, err = "Nada para refazer"} end
+	pcall(e.redo)
+	table.insert(h.u, e)
+	return {ok = true}
+end
+
+---------------------------------------------------------------- terreno
+local BIOMES = {
+	Pradaria = {base = Enum.Material.Grass, hill = Enum.Material.Grass, sub = Enum.Material.Ground},
+	Deserto = {base = Enum.Material.Sand, hill = Enum.Material.Sand, sub = Enum.Material.Sandstone},
+	Neve = {base = Enum.Material.Snow, hill = Enum.Material.Glacier, sub = Enum.Material.Ice},
+	Floresta = {base = Enum.Material.LeafyGrass, hill = Enum.Material.Grass, sub = Enum.Material.Mud},
+}
+local rng = Random.new()
+
+H.Terrain = function(plr, a)
+	local pos = a.pos
+	if typeof(pos) ~= "Vector3" then return {ok = false} end
+	pos = Vector3.new(clamp(num(pos.X, 0), -2000, 2000), clamp(num(pos.Y, 0), -100, 300), clamp(num(pos.Z, 0), -2000, 2000))
+	local r = clamp(num(a.radius, 16), 4, 64)
+	local mode = a.mode
+	local mat = (type(a.material) == "string" and TM[a.material]) and Enum.Material[a.material] or Enum.Material.Grass
+	local up = (mode == "Mountain") and (r * 3 + 8) or (r + 8)
+	local reg = Region3.new(pos - Vector3.new(r + 8, r + 8, r + 8), pos + Vector3.new(r + 8, up, r + 8)):ExpandToGrid(4)
+	local m0, o0 = terrain:ReadVoxels(reg, 4)
+
+	if mode == "Hill" then
+		terrain:FillBall(pos - Vector3.new(0, r * 0.4, 0), r, mat)
+	elseif mode == "Mountain" then
+		local n = 8
+		local hstep = r * 0.35
+		for i = 0, n - 1 do
+			local rad = r * (1 - i / n) + 1
+			local jx, jz = rng:NextNumber(-1, 1) * r * 0.06, rng:NextNumber(-1, 1) * r * 0.06
+			local mm = (i >= n - 2) and Enum.Material.Snow or ((i >= n - 5) and Enum.Material.Rock or mat)
+			terrain:FillCylinder(CFrame.new(pos + Vector3.new(jx, i * hstep + hstep / 2 - 2, jz)), hstep + 1, rad, mm)
+		end
+	elseif mode == "Flatten" then
+		terrain:FillBlock(CFrame.new(pos.X, pos.Y + r / 2, pos.Z), Vector3.new(r * 2, r, r * 2), Enum.Material.Air)
+		terrain:FillBlock(CFrame.new(pos.X, pos.Y - 4, pos.Z), Vector3.new(r * 2, 8, r * 2), mat)
+	elseif mode == "Lake" then
+		terrain:FillBall(pos, r, Enum.Material.Air)
+		terrain:FillCylinder(CFrame.new(pos.X, pos.Y - r * 0.25, pos.Z), r * 0.5, r * 0.85, Enum.Material.Water)
+	elseif mode == "Erase" then
+		terrain:FillBall(pos, r, Enum.Material.Air)
+	elseif mode == "Paint" then
+		if mat == Enum.Material.Water or mat == Enum.Material.Air then return {ok = false, err = "Escolha outro material"} end
+		local m, o = terrain:ReadVoxels(reg, 4)
+		local mn = reg.CFrame.Position - reg.Size / 2
+		for x = 1, #m do
+			for y = 1, #m[x] do
+				for z = 1, #m[x][y] do
+					if o[x][y][z] > 0 then
+						local c = mn + Vector3.new((x - 0.5) * 4, (y - 0.5) * 4, (z - 0.5) * 4)
+						if (c - pos).Magnitude <= r then
+							local cm = m[x][y][z]
+							if cm ~= Enum.Material.Water and cm ~= Enum.Material.Air then m[x][y][z] = mat end
+						end
+					end
+				end
+			end
+		end
+		terrain:WriteVoxels(reg, 4, m, o)
+	elseif mode == "Biome" then
+		local name = a.biome
+		if name == "Oceano" then
+			terrain:FillBall(pos, r + 3, Enum.Material.Sand)
+			terrain:FillBall(pos, r, Enum.Material.Air)
+			terrain:FillCylinder(CFrame.new(pos.X, pos.Y - r * 0.25, pos.Z), r * 0.5, r * 0.85, Enum.Material.Water)
+		else
+			local b = BIOMES[name] or BIOMES.Pradaria
+			terrain:FillCylinder(CFrame.new(pos.X, pos.Y - 6, pos.Z), 12, r, b.sub)
+			terrain:FillCylinder(CFrame.new(pos.X, pos.Y - 1, pos.Z), 2, r, b.base)
+			for _ = 1, math.floor(r / 8) + 3 do
+				local ang = rng:NextNumber(0, math.pi * 2)
+				local d = rng:NextNumber(0, r * 0.6)
+				local hr = rng:NextNumber(r * 0.15, r * 0.35)
+				terrain:FillBall(Vector3.new(pos.X + math.cos(ang) * d, pos.Y - hr * 0.2, pos.Z + math.sin(ang) * d), hr, b.hill)
+			end
+		end
+	else
+		return {ok = false, err = "Modo inválido"}
+	end
+
+	local m1, o1 = terrain:ReadVoxels(reg, 4)
+	push(plr, {
+		undo = function() terrain:WriteVoxels(reg, 4, m0, o0) end,
+		redo = function() terrain:WriteVoxels(reg, 4, m1, o1) end,
+	})
+	return {ok = true}
+end
+
+H.TerrainClear = function(plr)
+	terrain:Clear()
+	hist[plr] = {u = {}, r = {}}
+	return {ok = true}
+end
+
+---------------------------------------------------------------- projetos
+H.ProjList = function(plr)
+	local data, cloud = loadAll(plr.UserId)
+	local list = {}
+	for name, p in data do
+		table.insert(list, {name = name, t = p.t or 0, n = p.n or 0})
+	end
+	table.sort(list, function(x, y) return x.t > y.t end)
+	return {ok = true, list = list, cloud = cloud, current = currentName[plr]}
+end
+
+H.ProjSave = function(plr, a)
+	local name = cleanName(a.name)
+	if name == "" then return {ok = false, err = "Nome inválido"} end
+	local arr = {}
+	local n = 0
+	for _, c in project:GetChildren() do
+		if c:IsA("BasePart") or c:IsA("Model") or c:IsA("Folder") or (c:IsA("StringValue") and c:GetAttribute("IsScript")) then
+			table.insert(arr, serialize(c))
+		end
+	end
+	n = #project:GetDescendants()
+	local json = HttpService:JSONEncode(arr)
+	if #json > 3500000 then return {ok = false, err = "Projeto grande demais"} end
+	local data = loadAll(plr.UserId)
+	data[name] = {t = os.time(), d = json, n = n}
+	local cloud = saveAll(plr.UserId, data)
+	currentName[plr] = name
+	return {ok = true, cloud = cloud}
+end
+
+H.ProjLoad = function(plr, a)
+	local name = cleanName(a.name)
+	local data = loadAll(plr.UserId)
+	local p = data[name]
+	if not p then return {ok = false, err = "Projeto não encontrado"} end
+	local ok, arr = pcall(function() return HttpService:JSONDecode(p.d) end)
+	if not ok or type(arr) ~= "table" then return {ok = false, err = "Arquivo corrompido"} end
+	clearProject()
+	loadCount = 0
+	for _, t in arr do deserialize(t, project) end
+	currentName[plr] = name
+	return {ok = true, name = name}
+end
+
+H.ProjRename = function(plr, a)
+	local old, new = cleanName(a.old), cleanName(a.new)
+	if new == "" then return {ok = false, err = "Nome inválido"} end
+	local data = loadAll(plr.UserId)
+	if not data[old] then return {ok = false, err = "Projeto não encontrado"} end
+	if data[new] then return {ok = false, err = "Já existe esse nome"} end
+	data[new] = data[old]
+	data[old] = nil
+	saveAll(plr.UserId, data)
+	if currentName[plr] == old then currentName[plr] = new end
+	return {ok = true, name = new}
+end
+
+H.ProjDup = function(plr, a)
+	local old = cleanName(a.name)
+	local data = loadAll(plr.UserId)
+	if not data[old] then return {ok = false, err = "Projeto não encontrado"} end
+	local new = cleanName(old .. " copia")
+	local i = 2
+	while data[new] do new = cleanName(old .. " copia " .. i); i += 1 end
+	data[new] = {t = os.time(), d = data[old].d, n = data[old].n}
+	saveAll(plr.UserId, data)
+	return {ok = true, name = new}
+end
+
+H.ProjDelete = function(plr, a)
+	local name = cleanName(a.name)
+	local data = loadAll(plr.UserId)
+	if not data[name] then return {ok = false, err = "Projeto não encontrado"} end
+	data[name] = nil
+	saveAll(plr.UserId, data)
+	return {ok = true}
+end
+
+H.ProjNew = function(plr)
+	clearProject()
+	currentName[plr] = nil
+	return {ok = true}
+end
+
+rpc.OnServerInvoke = function(plr, action, a)
+	local fn = H[action]
+	if type(action) ~= "string" or not fn then return {ok = false} end
+	if type(a) ~= "table" then a = {} end
+	local ok, res = pcall(fn, plr, a)
+	if ok then return res end
+	warn("[StudioLite] " .. tostring(action) .. ": " .. tostring(res))
+	return {ok = false, err = "Erro interno"}
+end
+
+-- conteúdo inicial de exemplo
+if #project:GetChildren() == 0 then
+	local h = B.House()
+	place(h, Vector3.new(0, 0, 0))
+	h.Parent = project
+end
+]]></ProtectedString></Properties></Item></Item>
+<Item class="StarterGui" referent="RBX10"><Properties><string name="Name">StarterGui</string></Properties><Item class="LocalScript" referent="RBX11"><Properties><string name="Name">StudioLiteClient</string><ProtectedString name="Source"><![CDATA[-- STUDIO LITE :: cliente (interface mobile estilo editor profissional, câmera, seleção, gizmos)
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local RS = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local pg = player:WaitForChild("PlayerGui")
+local rpc = RS:WaitForChild("StudioRPC")
+local project = workspace:WaitForChild("Project")
+
+pcall(function() game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.All, false) end)
+
+---------------------------------------------------------------- tema
+local RGB = Color3.fromRGB
+local C = {
+	menu = RGB(30, 30, 30), tool = RGB(43, 43, 43), rail = RGB(33, 33, 33),
+	panel = RGB(40, 40, 40), head = RGB(31, 31, 31), cat = RGB(52, 52, 52),
+	line = RGB(22, 22, 22), sep = RGB(66, 66, 66), rowLine = RGB(50, 50, 50),
+	field = RGB(29, 29, 29), fieldLine = RGB(72, 72, 72),
+	btn = RGB(60, 60, 60), btnDown = RGB(80, 80, 80), btnOn = RGB(0, 92, 163),
+	sel = RGB(11, 90, 175), acc = RGB(0, 162, 255),
+	text = RGB(212, 212, 212), mut = RGB(138, 138, 138), white = RGB(255, 255, 255),
+	danger = RGB(176, 62, 62), editor = RGB(30, 30, 30),
+}
+local FONT, FONTB, FONTS, FONTC = Enum.Font.SourceSans, Enum.Font.SourceSansBold, Enum.Font.SourceSansSemibold, Enum.Font.Code
+local LEFT, CENTER, RIGHT = Enum.TextXAlignment.Left, Enum.TextXAlignment.Center, Enum.TextXAlignment.Right
+
+-- medidas fixas em pixels (não dependem da câmera nem de escala)
+local TOPM, TOPT, RAILW = 28, 34, 34
+local TOPH = TOPM + TOPT
+local LW = 84 -- largura da coluna de rótulos (Properties/Terrain)
+
+---------------------------------------------------------------- helpers
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in props do o[k] = v end
+	o.Parent = parent
+	return o
+end
+local function corner(o, r) mk("UICorner", {CornerRadius = UDim.new(0, r or 3)}, o) end
+local function stroke(o, col, th)
+	return mk("UIStroke", {Color = col or C.line, Thickness = th or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, o)
+end
+local function pad(o, l, t, r, b)
+	mk("UIPadding", {
+		PaddingLeft = UDim.new(0, l), PaddingTop = UDim.new(0, t or l),
+		PaddingRight = UDim.new(0, r or l), PaddingBottom = UDim.new(0, b or t or l),
+	}, o)
+end
+local function vlist(parent, gap)
+	return mk("UIListLayout", {Padding = UDim.new(0, gap or 0), SortOrder = Enum.SortOrder.LayoutOrder}, parent)
+end
+local function esc(s) return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")) end
+local function fmt(n)
+	n = math.round(n * 100) / 100
+	if n == 0 then return "0" end
+	return tostring(n)
+end
+local function snapv(v, s) return math.round(v / s) * s end
+
+---------------------------------------------------------------- ícones vetoriais (grade 16x16, desenhados com Frames)
+-- {"r",x,y,w,h,cor,rot} retângulo | {"c",x,y,w,h,cor} elipse | {"or",x,y,w,h,cor,esp} contorno | {"oc",...} contorno elíptico
+-- {"t",x,y,w,h,texto,cor,tamanho,rot} glifo. cor == nil -> usa a cor do botão (tingível)
+local ICON
+do
+local GR, GRL = RGB(168, 182, 202), RGB(208, 218, 232)
+local WOOD, WOODD = RGB(150, 108, 66), RGB(100, 66, 38)
+ICON = {
+	dot = {{"c", 5, 5, 6, 6, RGB(150, 150, 150)}},
+	-- ferramentas
+	select = {{"t", 0, -1, 14, 14, "▲", nil, 14, -32}, {"r", 8, 9, 2, 6, nil, -32}},
+	move = {{"r", 7, 2, 2, 12}, {"r", 2, 7, 12, 2}, {"t", 4, -2, 8, 7, "▲", nil, 8}, {"t", 4, 11, 8, 7, "▼", nil, 8},
+		{"t", -2, 4, 7, 8, "◀", nil, 8}, {"t", 11, 4, 7, 8, "▶", nil, 8}},
+	rotate = {{"oc", 2, 3, 11, 11, nil, 2}, {"t", 8, -2, 9, 8, "▶", nil, 9}},
+	scale = {{"or", 1, 5, 10, 10, nil, 1}, {"r", 8, 2, 7, 2, nil, 0}, {"r", 12, 2, 2, 7}, {"r", 5, 8, 9, 2, nil, -45}},
+	undo = {{"oc", 2, 3, 12, 12, nil, 2}, {"t", -2, -1, 9, 8, "◀", nil, 9}},
+	redo = {{"oc", 2, 3, 12, 12, nil, 2}, {"t", 9, -1, 9, 8, "▶", nil, 9}},
+	duplicate = {{"or", 1, 1, 9, 9, nil, 1}, {"or", 6, 6, 9, 9, nil, 1}},
+	delete = {{"r", 2, 3, 12, 2}, {"r", 6, 1, 4, 2}, {"or", 3, 5, 10, 10, nil, 1}, {"r", 6, 7, 1, 6}, {"r", 9, 7, 1, 6}},
+	focus = {{"oc", 3, 3, 10, 10, nil, 1}, {"c", 7, 7, 2, 2}, {"r", 7, 0, 2, 3}, {"r", 7, 13, 2, 3}, {"r", 0, 7, 3, 2}, {"r", 13, 7, 3, 2}},
+	parent = {{"t", 3, -1, 10, 9, "▲", nil, 10}, {"r", 7, 6, 2, 9}},
+	group = {{"or", 1, 1, 14, 14, nil, 1}, {"r", 4, 4, 4, 4}, {"r", 9, 8, 4, 4}},
+	save = {{"or", 2, 2, 12, 12, nil, 1}, {"r", 5, 2, 6, 4}, {"or", 5, 9, 6, 5, nil, 1}},
+	grid = {{"or", 1, 1, 14, 14, nil, 1}, {"r", 5, 1, 1, 14}, {"r", 10, 1, 1, 14}, {"r", 1, 5, 14, 1}, {"r", 1, 10, 14, 1}},
+	zoomin = {{"oc", 1, 1, 10, 10, nil, 1}, {"r", 3, 5, 6, 2}, {"r", 5, 3, 2, 6}, {"r", 10, 12, 6, 2, nil, 45}},
+	zoomout = {{"oc", 1, 1, 10, 10, nil, 1}, {"r", 3, 5, 6, 2}, {"r", 10, 12, 6, 2, nil, 45}},
+	close = {{"r", 7, 2, 2, 12, nil, 45}, {"r", 7, 2, 2, 12, nil, -45}},
+	search = {{"oc", 1, 1, 10, 10, nil, 1}, {"r", 10, 12, 6, 2, nil, 45}},
+	-- painéis
+	p_explorer = {{"r", 1, 2, 3, 3}, {"r", 6, 3, 9, 1}, {"r", 2, 5, 1, 9}, {"r", 3, 8, 2, 1}, {"r", 3, 13, 2, 1},
+		{"r", 5, 7, 3, 3}, {"r", 10, 8, 5, 1}, {"r", 5, 12, 3, 3}, {"r", 10, 13, 5, 1}},
+	p_props = {{"r", 1, 3, 14, 1}, {"r", 1, 8, 14, 1}, {"r", 1, 13, 14, 1}, {"r", 9, 1, 3, 5}, {"r", 4, 6, 3, 5}, {"r", 10, 11, 3, 5}},
+	p_toolbox = {{"or", 1, 5, 14, 9, nil, 1}, {"or", 5, 2, 6, 4, nil, 1}, {"r", 1, 8, 14, 1}},
+	p_script = {{"t", -2, 0, 20, 15, "</>", nil, 11}},
+	p_terrain = {{"t", -1, 2, 11, 13, "▲", nil, 14}, {"t", 5, 5, 12, 11, "▲", nil, 11}},
+	p_projects = {{"r", 1, 2, 6, 3}, {"or", 1, 4, 14, 10, nil, 1}},
+	-- classes (coloridos) / itens da toolbox
+	Block = {{"r", 2, 3, 12, 11, GR}, {"r", 2, 3, 12, 3, GRL}},
+	Ball = {{"c", 1, 1, 14, 14, GR}, {"c", 4, 3, 4, 4, GRL}},
+	Cylinder = {{"c", 3, 1, 10, 5, GRL}, {"r", 3, 3, 10, 10, GR}, {"c", 3, 10, 10, 5, GR}},
+	Wedge = {{"t", 0, 0, 16, 16, "◢", GR, 18}},
+	Corner = {{"t", 0, 0, 16, 16, "◣", GR, 18}},
+	Floor = {{"r", 0, 9, 16, 4, GR}, {"r", 0, 9, 16, 1, GRL}},
+	Wall = {{"r", 1, 2, 14, 12, RGB(190, 120, 100)}, {"r", 1, 6, 14, 1, RGB(110, 56, 46)}, {"r", 1, 10, 14, 1, RGB(110, 56, 46)},
+		{"r", 6, 2, 1, 4, RGB(110, 56, 46)}, {"r", 10, 6, 1, 4, RGB(110, 56, 46)}, {"r", 6, 10, 1, 4, RGB(110, 56, 46)}},
+	Neon = {{"r", 3, 3, 10, 10, RGB(0, 230, 255)}, {"or", 1, 1, 14, 14, RGB(0, 150, 190), 1}},
+	Crate = {{"r", 2, 2, 12, 12, WOOD}, {"or", 2, 2, 12, 12, WOODD, 1}, {"r", 1, 7, 14, 1, WOODD, 45}, {"r", 1, 7, 14, 1, WOODD, -45}},
+	House = {{"r", 3, 7, 10, 7, RGB(214, 198, 168)}, {"t", 0, -1, 16, 10, "▲", RGB(188, 78, 58), 15}, {"r", 7, 10, 3, 4, WOODD}},
+	Tree = {{"r", 7, 9, 2, 6, WOOD}, {"c", 2, 1, 12, 10, RGB(66, 148, 70)}},
+	Tower = {{"r", 5, 4, 6, 11, RGB(170, 170, 176)}, {"r", 4, 3, 8, 2, RGB(150, 150, 156)}, {"r", 4, 1, 2, 2, RGB(150, 150, 156)},
+		{"r", 7, 1, 2, 2, RGB(150, 150, 156)}, {"r", 10, 1, 2, 2, RGB(150, 150, 156)}},
+	Bridge = {{"r", 0, 6, 16, 3, WOOD}, {"r", 2, 9, 2, 6, WOODD}, {"r", 12, 9, 2, 6, WOODD}, {"r", 0, 3, 16, 1, WOODD}},
+	Fence = {{"r", 2, 3, 2, 11, WOOD}, {"r", 7, 3, 2, 11, WOOD}, {"r", 12, 3, 2, 11, WOOD}, {"r", 1, 5, 14, 2, WOODD}, {"r", 1, 10, 14, 2, WOODD}},
+	Lamp = {{"r", 7, 6, 2, 9, RGB(112, 112, 118)}, {"c", 4, 1, 8, 7, RGB(255, 226, 120)}},
+	Campfire = {{"t", 1, -1, 14, 13, "▲", RGB(255, 140, 40), 15}, {"r", 1, 12, 14, 2, WOOD, 15}, {"r", 1, 12, 14, 2, WOODD, -15}},
+	Stairs = {{"r", 1, 11, 5, 4, GR}, {"r", 6, 7, 5, 8, GR}, {"r", 11, 3, 4, 12, GR}},
+	Folder = {{"r", 1, 3, 6, 3, RGB(214, 174, 84)}, {"r", 1, 5, 14, 9, RGB(238, 198, 104)}},
+	Model = {{"or", 2, 6, 8, 8, RGB(120, 180, 255), 1}, {"or", 6, 2, 8, 8, RGB(120, 180, 255), 1}},
+	Script = {{"r", 3, 1, 10, 14, RGB(96, 172, 255)}, {"r", 5, 4, 6, 1, RGB(18, 38, 66)}, {"r", 5, 7, 6, 1, RGB(18, 38, 66)}, {"r", 5, 10, 4, 1, RGB(18, 38, 66)}},
+	LocalScript = {{"r", 3, 1, 10, 14, RGB(80, 204, 170)}, {"r", 5, 4, 6, 1, RGB(14, 54, 44)}, {"r", 5, 7, 6, 1, RGB(14, 54, 44)}, {"r", 5, 10, 4, 1, RGB(14, 54, 44)}},
+	ModuleScript = {{"r", 3, 1, 10, 14, RGB(176, 136, 255)}, {"r", 5, 4, 6, 1, RGB(40, 24, 72)}, {"r", 5, 7, 6, 1, RGB(40, 24, 72)}, {"r", 5, 10, 4, 1, RGB(40, 24, 72)}},
+	Terrain = {{"t", -1, 1, 18, 16, "▲", RGB(92, 172, 92), 16}},
+	Workspace = {{"oc", 1, 1, 14, 14, RGB(120, 190, 255), 1}, {"r", 1, 7, 14, 1, RGB(120, 190, 255)}, {"r", 7, 1, 1, 14, RGB(120, 190, 255)}},
+	Baseplate = {{"r", 1, 9, 14, 4, GR}, {"r", 1, 9, 14, 1, GRL}},
+}
+end
+
+local function drawIcon(parent, name, size, col)
+	local spec = ICON[name] or ICON.dot
+	local k = size / 16
+	local root = mk("Frame", {
+		Name = "Icon", BackgroundTransparency = 1, Size = UDim2.fromOffset(size, size),
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	}, parent)
+	for _, s in spec do
+		local kind = s[1]
+		local x, y = math.floor(s[2] * k + 0.5), math.floor(s[3] * k + 0.5)
+		local w, h = math.max(1, math.floor(s[4] * k + 0.5)), math.max(1, math.floor(s[5] * k + 0.5))
+		if kind == "r" or kind == "c" then
+			local c = s[6]
+			local f = mk("Frame", {
+				BackgroundColor3 = c or col or C.text, BorderSizePixel = 0, Position = UDim2.fromOffset(x, y),
+				Size = UDim2.fromOffset(w, h), Rotation = s[7] or 0,
+			}, root)
+			if kind == "c" then mk("UICorner", {CornerRadius = UDim.new(1, 0)}, f) end
+			if not c then f:SetAttribute("Tint", true) end
+		elseif kind == "or" or kind == "oc" then
+			local c = s[6]
+			local th = math.max(1, math.floor((s[7] or 1) * k + 0.5))
+			local f = mk("Frame", {
+				BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(x + th, y + th),
+				Size = UDim2.fromOffset(math.max(1, w - 2 * th), math.max(1, h - 2 * th)),
+			}, root)
+			if kind == "oc" then mk("UICorner", {CornerRadius = UDim.new(1, 0)}, f) end
+			local st = stroke(f, c or col or C.text, th)
+			if not c then st:SetAttribute("Tint", true) end
+		elseif kind == "t" then
+			local c = s[7]
+			local t = mk("TextLabel", {
+				BackgroundTransparency = 1, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), Text = s[6],
+				Font = FONTB, TextSize = math.max(6, math.floor((s[8] or 12) * k + 0.5)), TextColor3 = c or col or C.text,
+				TextXAlignment = CENTER, TextYAlignment = Enum.TextYAlignment.Center, Rotation = s[9] or 0,
+			}, root)
+			if not c then t:SetAttribute("Tint", true) end
+		end
+	end
+	return root
+end
+local function tintIcon(root, col)
+	for _, d in root:GetDescendants() do
+		if d:GetAttribute("Tint") then
+			if d:IsA("UIStroke") then d.Color = col
+			elseif d:IsA("TextLabel") then d.TextColor3 = col
+			else d.BackgroundColor3 = col end
+		end
+	end
+end
+-- ícone posicionado por canto superior esquerdo (para linhas de lista)
+local function iconAt(parent, name, size, x, y, col)
+	local holder = mk("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(size, size), Position = UDim2.fromOffset(x, y)}, parent)
+	drawIcon(holder, name, size, col)
+	return holder
+end
+
+---------------------------------------------------------------- componentes
+-- efeito de toque/seleção para botões
+local function fx(b, flat)
+	b.AutoButtonColor = false
+	b:SetAttribute("Flat", flat or false)
+	b.BackgroundTransparency = flat and 1 or 0
+	b.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+			if not b:GetAttribute("On") then b.BackgroundColor3 = C.btnDown; b.BackgroundTransparency = 0 end
+		end
+	end)
+	b.InputEnded:Connect(function()
+		if not b:GetAttribute("On") then
+			b.BackgroundColor3 = b:GetAttribute("Base") or C.btn
+			b.BackgroundTransparency = b:GetAttribute("Flat") and 1 or 0
+		end
+	end)
+end
+local function setOn(b, on)
+	b:SetAttribute("On", on)
+	if on then
+		b.BackgroundColor3 = C.btnOn; b.BackgroundTransparency = 0
+	else
+		b.BackgroundColor3 = b:GetAttribute("Base") or C.btn
+		b.BackgroundTransparency = b:GetAttribute("Flat") and 1 or 0
+	end
+	local ic = b:FindFirstChild("Icon")
+	if ic then tintIcon(ic, on and C.white or C.text) end
+	if b:IsA("TextButton") and b.Text ~= "" then b.TextColor3 = on and C.white or C.text end
+end
+local function btn(parent, text, cb, props)
+	local b = mk("TextButton", {
+		Text = text, Font = FONT, TextSize = 14, TextColor3 = C.text, BackgroundColor3 = C.btn,
+		Size = UDim2.fromOffset(70, 24), BorderSizePixel = 0,
+	}, parent)
+	corner(b, 3)
+	fx(b, false)
+	if props then for k, v in props do b[k] = v end end
+	b:SetAttribute("Base", b.BackgroundColor3)
+	if cb then b.Activated:Connect(cb) end
+	return b
+end
+-- botão compacto com largura automática
+local function chip(parent, text, cb, h)
+	local b = btn(parent, text, cb, {Size = UDim2.fromOffset(0, h or 22), AutomaticSize = Enum.AutomaticSize.X, TextSize = 13})
+	pad(b, 8, 0, 8, 0)
+	local n = (parent:GetAttribute("ChipN") or 0) + 1
+	parent:SetAttribute("ChipN", n)
+	b.LayoutOrder = n
+	return b
+end
+-- botão só com ícone
+local function ibtn(parent, icon, cb, w, h, isz)
+	local b = mk("TextButton", {Text = "", Size = UDim2.fromOffset(w or 28, h or 26), BorderSizePixel = 0}, parent)
+	corner(b, 3)
+	b.BackgroundColor3 = C.btn
+	fx(b, true)
+	drawIcon(b, icon, isz or 16, C.text)
+	if cb then b.Activated:Connect(cb) end
+	return b
+end
+local function lbl(parent, text, props)
+	local l = mk("TextLabel", {
+		Text = text, Font = FONT, TextSize = 14, TextColor3 = C.text, BackgroundTransparency = 1,
+		TextXAlignment = LEFT, Size = UDim2.new(1, 0, 0, 20),
+	}, parent)
+	if props then for k, v in props do l[k] = v end end
+	return l
+end
+local function tbox(parent, props)
+	local t = mk("TextBox", {
+		BackgroundColor3 = C.field, TextColor3 = C.text, Font = FONT, TextSize = 14,
+		ClearTextOnFocus = false, Text = "", BorderSizePixel = 0, TextXAlignment = LEFT,
+		PlaceholderColor3 = C.mut, Size = UDim2.new(1, 0, 0, 20), ClipsDescendants = true,
+	}, parent)
+	corner(t, 2)
+	local st = stroke(t, C.fieldLine)
+	pad(t, 6, 0, 6, 0)
+	t.Focused:Connect(function() st.Color = C.acc end)
+	t.FocusLost:Connect(function() st.Color = C.fieldLine end)
+	if props then for k, v in props do t[k] = v end end
+	return t
+end
+local function hscroll(parent, props)
+	local s = mk("ScrollingFrame", {
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0, CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.X, ScrollingDirection = Enum.ScrollingDirection.X, Active = true,
+	}, parent)
+	if props then for k, v in props do s[k] = v end end
+	mk("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 2), VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, s)
+	return s
+end
+local function vscroll(parent, props)
+	local s = mk("ScrollingFrame", {
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(),
+		ScrollBarImageColor3 = RGB(100, 100, 100), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y, Active = true, VerticalScrollBarInset = Enum.ScrollBarInset.None,
+	}, parent)
+	if props then for k, v in props do s[k] = v end end
+	return s
+end
+local function vsep(parent)
+	return mk("Frame", {BackgroundColor3 = C.sep, BorderSizePixel = 0, Size = UDim2.fromOffset(1, 18)}, parent)
+end
+
+---------------------------------------------------------------- estado
+local selected = nil
+local tool = "Select"
+local snapI = 3
+local MSNAP = {0.1, 0.5, 1, 2, 4}
+local RSNAP = {1, 5, 15, 45, 90}
+local expanded = {[project] = true}
+local moveMode = false
+local brushOn = false
+local tMode, tBiome, tMat, tRad = "Hill", "Pradaria", "Grass", 16
+local currentProject = nil
+local drag = nil
+local lastHandle = 0
+local cam = {focus = Vector3.new(0, 6, 0), yaw = math.rad(35), pitch = math.rad(-30), dist = 48}
+
+local toast, selectObj, openPanel, closePanel, togglePanel, scheduleExplorer, refreshProps, openDoc, refreshDocs, updateGizmo, refreshProjects, saveProject
+
+---------------------------------------------------------------- GUI base
+local gui = mk("ScreenGui", {Name = "StudioLiteUI", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 5}, pg)
+-- respeita entalhes/áreas seguras do aparelho e mantém tamanho fixo em pixels (independente da câmera)
+pcall(function() gui.ScreenInsets = Enum.ScreenInsets.DeviceSafeInsets end)
+
+local toastLbl = mk("TextLabel", {
+	Text = "", Font = FONT, TextSize = 14, TextColor3 = C.text, BackgroundColor3 = RGB(20, 20, 20), BackgroundTransparency = 0.04,
+	AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromOffset(300, TOPH + 8), Size = UDim2.fromOffset(0, 26),
+	AutomaticSize = Enum.AutomaticSize.XY, Visible = false, ZIndex = 80, BorderSizePixel = 0, TextWrapped = true,
+}, gui)
+corner(toastLbl, 3)
+stroke(toastLbl, RGB(80, 80, 80))
+pad(toastLbl, 10, 5, 10, 5)
+local toastLimit = mk("UISizeConstraint", {MaxSize = Vector2.new(360, 80)}, toastLbl)
+local toastId = 0
+toast = function(msg)
+	toastId += 1
+	local id = toastId
+	toastLbl.Text = msg
+	toastLbl.Visible = true
+	task.delay(2.6, function()
+		if id == toastId then toastLbl.Visible = false end
+	end)
+end
+
+local function call(action, data)
+	local ok, res = pcall(function() return rpc:InvokeServer(action, data or {}) end)
+	if not ok or type(res) ~= "table" then
+		toast("Falha de comunicação com o servidor")
+		return {ok = false}
+	end
+	if not res.ok and res.err then toast(res.err) end
+	return res
+end
+
+---------------------------------------------------------------- helpers de objetos
+local function getCF(s)
+	if s:IsA("BasePart") then return s.CFrame end
+	return s:GetPivot()
+end
+local function setProps(inst, props)
+	if not inst then return false end
+	return call("Set", {inst = inst, props = props}).ok
+end
+local function isDoc(s) return s and s:IsA("StringValue") and s:GetAttribute("IsScript") == true end
+
+local function groundAt(p)
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = {project}
+	local r = workspace:Raycast(Vector3.new(p.X, p.Y + 500, p.Z), Vector3.new(0, -1000, 0), rp)
+	return r and r.Position or Vector3.new(p.X, 0, p.Z)
+end
+local rnd = Random.new()
+local function createObject(kind)
+	local off = Vector3.new(rnd:NextNumber(-4, 4), 0, rnd:NextNumber(-4, 4))
+	local r = call("Create", {kind = kind, pos = groundAt(cam.focus + off)})
+	if r.ok and r.inst then
+		local t0 = os.clock()
+		while not r.inst:IsDescendantOf(project) and os.clock() - t0 < 1.5 do task.wait() end
+		selectObj(r.inst)
+		toast("Criado: " .. r.inst.Name)
+	end
+end
+local function deleteSel()
+	if not selected then return toast("Nada selecionado") end
+	local r = call("Delete", {inst = selected})
+	if r.ok then selectObj(nil) end
+end
+local function duplicateSel()
+	if not selected then return toast("Nada selecionado") end
+	local r = call("Duplicate", {inst = selected})
+	if r.ok and r.inst then
+		local t0 = os.clock()
+		while not r.inst:IsDescendantOf(project) and os.clock() - t0 < 1.5 do task.wait() end
+		selectObj(r.inst)
+	end
+end
+local function doUndo() local r = call("Undo"); if r.ok then toast("Desfeito") end end
+local function doRedo() local r = call("Redo"); if r.ok then toast("Refeito") end end
+local function focusSel()
+	if selected then
+		local cf = getCF(selected)
+		cam.focus = cf.Position
+		local size = selected:IsA("BasePart") and selected.Size or select(2, selected:GetBoundingBox())
+		cam.dist = math.clamp(size.Magnitude * 2, 12, 300)
+	else
+		cam.focus = Vector3.new(0, 6, 0)
+		cam.dist = 48
+	end
+end
+
+
+---------------------------------------------------------------- janelas de diálogo
+local function pick(title, options, cb)
+	local vs = gui.AbsoluteSize
+	local ov = mk("TextButton", {Text = "", AutoButtonColor = false, BackgroundColor3 = RGB(0, 0, 0), BackgroundTransparency = 0.55, Size = UDim2.fromScale(1, 1), ZIndex = 50, BorderSizePixel = 0}, gui)
+	local hgt = math.min(vs.Y - 24, 30 + #options * 28 + 10)
+	local box = mk("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.9, 0, 0, hgt), BackgroundColor3 = C.panel, BorderSizePixel = 0, Active = true, ClipsDescendants = true}, ov)
+	mk("UISizeConstraint", {MaxSize = Vector2.new(300, 400)}, box)
+	corner(box, 3)
+	stroke(box, C.fieldLine)
+	local h = mk("Frame", {Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = C.head, BorderSizePixel = 0}, box)
+	lbl(h, title, {Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -40, 1, 0), Font = FONTS, TextTruncate = Enum.TextTruncate.AtEnd})
+	local x = ibtn(h, "close", function() ov:Destroy() end, 24, 24, 10)
+	x.AnchorPoint = Vector2.new(1, 0.5)
+	x.Position = UDim2.new(1, -3, 0.5, 0)
+	local sc = vscroll(box, {Position = UDim2.fromOffset(0, 26), Size = UDim2.new(1, 0, 1, -26)})
+	vlist(sc, 0)
+	ov.Activated:Connect(function() ov:Destroy() end)
+	for i, o in options do
+		local label, value = o, o
+		if type(o) == "table" then label, value = o[1], o[2] end
+		local b = mk("TextButton", {
+			Text = label, Font = FONT, TextSize = 14, TextColor3 = C.text, BackgroundColor3 = C.btn, BackgroundTransparency = 1,
+			Size = UDim2.new(1, 0, 0, 28), BorderSizePixel = 0, TextXAlignment = LEFT, LayoutOrder = i, AutoButtonColor = false,
+		}, sc)
+		pad(b, 12, 0, 8, 0)
+		b.InputBegan:Connect(function(inp)
+			if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then b.BackgroundTransparency = 0 end
+		end)
+		b.InputEnded:Connect(function() b.BackgroundTransparency = 1 end)
+		mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.rowLine, BorderSizePixel = 0}, b)
+		b.Activated:Connect(function() ov:Destroy(); cb(value) end)
+	end
+end
+local function confirm(text, fn)
+	local ov = mk("TextButton", {Text = "", AutoButtonColor = false, BackgroundColor3 = RGB(0, 0, 0), BackgroundTransparency = 0.55, Size = UDim2.fromScale(1, 1), ZIndex = 50, BorderSizePixel = 0}, gui)
+	local box = mk("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.9, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.panel, BorderSizePixel = 0, Active = true}, ov)
+	mk("UISizeConstraint", {MaxSize = Vector2.new(300, 300)}, box)
+	corner(box, 3)
+	stroke(box, C.fieldLine)
+	pad(box, 12, 12, 12, 12)
+	vlist(box, 10)
+	lbl(box, text, {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = 1})
+	local row = mk("Frame", {Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = 2}, box)
+	mk("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right, Padding = UDim.new(0, 6)}, row)
+	btn(row, "Cancelar", function() ov:Destroy() end, {Size = UDim2.fromOffset(84, 26), LayoutOrder = 1})
+	btn(row, "Confirmar", function() ov:Destroy(); fn() end, {Size = UDim2.fromOffset(84, 26), LayoutOrder = 2, BackgroundColor3 = C.btnOn})
+	ov.Activated:Connect(function() ov:Destroy() end)
+end
+
+
+---------------------------------------------------------------- barra de menu (topo)
+local menuBar = mk("Frame", {Name = "MenuBar", Size = UDim2.new(1, 0, 0, TOPM), BackgroundColor3 = C.menu, BorderSizePixel = 0, Active = true, ZIndex = 3}, gui)
+mk("Frame", {Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, menuBar)
+do
+	local logo = mk("Frame", {Position = UDim2.fromOffset(8, 6), Size = UDim2.fromOffset(16, 16), BackgroundColor3 = C.acc, BorderSizePixel = 0}, menuBar)
+	corner(logo, 3)
+	lbl(logo, "S", {Size = UDim2.fromScale(1, 1), TextXAlignment = CENTER, Font = FONTB, TextSize = 13, TextColor3 = C.white})
+end
+lbl(menuBar, "Studio Lite", {Position = UDim2.fromOffset(30, 0), Size = UDim2.fromOffset(74, TOPM), Font = FONTS, TextSize = 15})
+mk("Frame", {Position = UDim2.fromOffset(106, 7), Size = UDim2.fromOffset(1, 14), BackgroundColor3 = C.sep, BorderSizePixel = 0}, menuBar)
+local projLbl = lbl(menuBar, "sem nome", {Position = UDim2.fromOffset(114, 0), Size = UDim2.new(1, -(114 + 96), 1, 0), TextColor3 = C.mut, TextTruncate = Enum.TextTruncate.AtEnd, TextSize = 13})
+local function setProjectName(n)
+	currentProject = n
+	projLbl.Text = n or "sem nome"
+end
+do
+	local r = mk("Frame", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -4, 0, 0), Size = UDim2.fromOffset(88, TOPM), BackgroundTransparency = 1}, menuBar)
+	mk("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder}, r)
+	ibtn(r, "undo", doUndo, 28, 22, 15).LayoutOrder = 1
+	ibtn(r, "redo", doRedo, 28, 22, 15).LayoutOrder = 2
+	ibtn(r, "save", function() saveProject(true) end, 28, 22, 15).LayoutOrder = 3
+end
+
+---------------------------------------------------------------- barra de ferramentas
+local tbar = hscroll(gui, {Name = "Toolbar", Position = UDim2.fromOffset(0, TOPM), Size = UDim2.new(1, 0, 0, TOPT), BackgroundTransparency = 0, ZIndex = 3})
+tbar.BackgroundColor3 = C.tool
+pad(tbar, 6, 0, 6, 0)
+mk("Frame", {Position = UDim2.new(0, 0, 0, TOPH - 1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0, ZIndex = 4}, gui)
+
+local toolBtns = {}
+local function setTool(t)
+	tool = t
+	for k, b in toolBtns do setOn(b, k == t) end
+	updateGizmo()
+	refreshProps()
+end
+local tOrder = 0
+local function T(o) tOrder += 1; o.LayoutOrder = tOrder; return o end
+for _, t in {{"Select", "select"}, {"Move", "move"}, {"Rotate", "rotate"}, {"Scale", "scale"}} do
+	toolBtns[t[1]] = T(ibtn(tbar, t[2], function() setTool(t[1]) end, 32, 28, 17))
+end
+T(vsep(tbar))
+T(ibtn(tbar, "duplicate", duplicateSel, 30, 28, 16))
+T(ibtn(tbar, "delete", deleteSel, 30, 28, 16))
+T(ibtn(tbar, "focus", focusSel, 30, 28, 16))
+T(ibtn(tbar, "parent", function()
+	if selected and selected.Parent and selected.Parent ~= project then selectObj(selected.Parent) else toast("Sem objeto pai") end
+end, 30, 28, 16))
+T(vsep(tbar))
+local snapBtn
+snapBtn = T(btn(tbar, "", function()
+	snapI = snapI % #MSNAP + 1
+	snapBtn.Text = MSNAP[snapI] .. " / " .. RSNAP[snapI] .. "°"
+	refreshProps()
+end, {Size = UDim2.fromOffset(86, 26), TextXAlignment = LEFT, TextSize = 13}))
+pad(snapBtn, 25, 0, 4, 0)
+iconAt(snapBtn, "grid", 13, -19, 6, C.mut)
+snapBtn.Text = MSNAP[snapI] .. " / " .. RSNAP[snapI] .. "°"
+
+---------------------------------------------------------------- trilho lateral (abre/fecha janelas) + zoom
+local TABS = {
+	{"Explorer", "Explorer", "p_explorer"}, {"Props", "Properties", "p_props"}, {"Toolbox", "Toolbox", "p_toolbox"},
+	{"Script", "Script", "p_script"}, {"Terreno", "Terrain", "p_terrain"}, {"Projetos", "Projects", "p_projects"},
+}
+local rail = mk("Frame", {Name = "Rail", BackgroundColor3 = C.rail, BorderSizePixel = 0, Active = true, Position = UDim2.fromOffset(0, TOPH), Size = UDim2.new(0, RAILW, 1, -TOPH), ZIndex = 2}, gui)
+mk("Frame", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 1, 1, 0), BackgroundColor3 = C.line, BorderSizePixel = 0}, rail)
+local railTop = mk("ScrollingFrame", {
+	BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0, Size = UDim2.new(1, -1, 1, -70), CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y, Active = true,
+}, rail)
+mk("UIListLayout", {Padding = UDim.new(0, 2), HorizontalAlignment = Enum.HorizontalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, railTop)
+pad(railTop, 0, 4, 0, 4)
+local railBtns = {}
+for i, t in TABS do
+	railBtns[t[1]] = ibtn(railTop, t[3], function() togglePanel(t[1]) end, 28, 28, 16)
+	railBtns[t[1]].LayoutOrder = i * 2
+	if i == 3 then
+		local s = mk("Frame", {Size = UDim2.fromOffset(18, 1), BackgroundColor3 = C.sep, BorderSizePixel = 0, LayoutOrder = i * 2 + 1}, railTop)
+	end
+end
+do
+	local zb = mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, -1, 0, 66), BackgroundTransparency = 1}, rail)
+	mk("Frame", {Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, zb)
+	mk("UIListLayout", {Padding = UDim.new(0, 2), HorizontalAlignment = Enum.HorizontalAlignment.Center, VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, zb)
+	ibtn(zb, "zoomin", function() cam.dist = math.clamp(cam.dist * 0.75, 3, 800) end, 28, 28, 16).LayoutOrder = 1
+	ibtn(zb, "zoomout", function() cam.dist = math.clamp(cam.dist * 1.33, 3, 800) end, 28, 28, 16).LayoutOrder = 2
+end
+
+---------------------------------------------------------------- janelas acopláveis
+local panels, content, openList = {}, {}, {}
+local function makePanel(key, title, icon)
+	local f = mk("Frame", {Name = key, Visible = false, BackgroundColor3 = C.panel, BorderSizePixel = 0, Active = true, ClipsDescendants = true}, gui)
+	stroke(f, C.line)
+	local h = mk("Frame", {Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = C.head, BorderSizePixel = 0}, f)
+	iconAt(h, icon, 14, 8, 5, C.mut)
+	lbl(h, title, {Font = FONTS, TextSize = 14, Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -60, 1, 0)})
+	local x = ibtn(h, "close", function() closePanel(key) end, 24, 22, 10)
+	x.AnchorPoint = Vector2.new(1, 0.5)
+	x.Position = UDim2.new(1, -3, 0.5, 0)
+	mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, h)
+	local c = mk("Frame", {Position = UDim2.fromOffset(0, 24), Size = UDim2.new(1, 0, 1, -24), BackgroundTransparency = 1, ClipsDescendants = true}, f)
+	panels[key] = f
+	return c
+end
+for _, t in TABS do content[t[1]] = makePanel(t[1], t[2], t[3]) end
+
+local function tabIndex(key)
+	for i, t in TABS do if t[1] == key then return i end end
+	return 99
+end
+local function layout()
+	local vs = gui.AbsoluteSize
+	local W, H = vs.X, vs.Y
+	local land = W > H
+	local maxOpen = land and 2 or 1
+	local vis = {}
+	for i = math.max(1, #openList - maxOpen + 1), #openList do table.insert(vis, openList[i]) end
+	table.sort(vis, function(a, b) return tabIndex(a) < tabIndex(b) end)
+	for _, p in panels do p.Visible = false end
+	for k, b in railBtns do setOn(b, table.find(vis, k) ~= nil) end
+	local freeL, freeR = RAILW, W
+	local n = #vis
+	if n > 0 then
+		if land then
+			local dockW = math.clamp(math.floor(W * 0.4), 240, 340)
+			dockW = math.max(200, math.min(dockW, W - RAILW - 120))
+			local total = H - TOPH
+			local y = TOPH
+			for i, key in vis do
+				local ph = (i == n) and (TOPH + total - y) or math.floor(total / n)
+				local p = panels[key]
+				p.AnchorPoint = Vector2.new(0, 0)
+				p.Position = UDim2.fromOffset(W - dockW, y)
+				p.Size = UDim2.fromOffset(dockW, ph)
+				p.Visible = true
+				y += ph
+			end
+			freeR = W - dockW
+		else
+			local ph = math.clamp(math.floor(H * 0.46), 200, math.max(200, H - TOPH - 60))
+			local p = panels[vis[1]]
+			p.AnchorPoint = Vector2.new(0, 0)
+			p.Position = UDim2.fromOffset(RAILW, H - ph)
+			p.Size = UDim2.fromOffset(W - RAILW, ph)
+			p.Visible = true
+		end
+	end
+	toastLimit.MaxSize = Vector2.new(math.max(120, math.min(360, W - 60)), 80)
+	toastLbl.Position = UDim2.fromOffset(math.floor((freeL + freeR) / 2), TOPH + 8)
+end
+openPanel = function(key)
+	local i = table.find(openList, key)
+	if i then table.remove(openList, i) end
+	table.insert(openList, key)
+	layout()
+	if key == "Projetos" then refreshProjects() end
+end
+closePanel = function(key)
+	local i = table.find(openList, key)
+	if i then table.remove(openList, i) end
+	layout()
+end
+togglePanel = function(key)
+	local vs = gui.AbsoluteSize
+	local maxOpen = vs.X > vs.Y and 2 or 1
+	local visible = false
+	for i = math.max(1, #openList - maxOpen + 1), #openList do
+		if openList[i] == key then visible = true end
+	end
+	if visible then closePanel(key) else openPanel(key) end
+end
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(layout)
+
+
+---------------------------------------------------------------- EXPLORER
+local classIcon, renderExplorer
+do
+local ex = content["Explorer"]
+local exFilterRow = mk("Frame", {Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1}, ex)
+pad(exFilterRow, 5, 4, 5, 3)
+local exFilter = tbox(exFilterRow, {Size = UDim2.fromScale(1, 1), PlaceholderText = "Filtrar objetos...", TextSize = 13})
+iconAt(exFilter, "search", 12, -16, 3, C.mut)
+local exFilterPad = exFilter:FindFirstChildOfClass("UIPadding")
+if exFilterPad then exFilterPad.PaddingLeft = UDim.new(0, 22) end
+
+local exBar = hscroll(ex, {Position = UDim2.fromOffset(0, 30), Size = UDim2.new(1, 0, 0, 28)})
+pad(exBar, 5, 0, 5, 0)
+mk("Frame", {Position = UDim2.fromOffset(0, 58), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, ex)
+local exList = vscroll(ex, {Position = UDim2.fromOffset(0, 59), Size = UDim2.new(1, 0, 1, -59)})
+vlist(exList, 0)
+
+local moveChip
+local function setMoveMode(v)
+	moveMode = v
+	if moveChip then setOn(moveChip, v) end
+end
+local function addExBtn(text, cb)
+	return chip(exBar, text, cb, 22)
+end
+addExBtn("+ Folder", function() createObject("Folder") end)
+addExBtn("+ Model", function() createObject("Model") end)
+addExBtn("Group", function()
+	if not selected then return toast("Nada selecionado") end
+	local r = call("Group", {inst = selected})
+	if r.ok and r.inst then task.wait(0.1); selectObj(r.inst) end
+end)
+addExBtn("Ungroup", function()
+	if not selected then return toast("Nada selecionado") end
+	if call("Ungroup", {inst = selected}).ok then selectObj(nil) end
+end)
+moveChip = addExBtn("Move to", function()
+	if moveMode then setMoveMode(false); return toast("Cancelado") end
+	if not selected then return toast("Selecione um objeto primeiro") end
+	setMoveMode(true)
+	toast("Toque no destino (Project, Model ou Pasta)")
+end)
+addExBtn("Duplicate", duplicateSel)
+addExBtn("Delete", deleteSel)
+
+function classIcon(i)
+	if isDoc(i) then
+		local k = i:GetAttribute("Kind")
+		return (type(k) == "string" and ICON[k]) and k or "Script"
+	end
+	if i:IsA("Model") then return "Model" end
+	if i:IsA("Folder") then return "Folder" end
+	if i:IsA("WedgePart") then return "Wedge" end
+	if i:IsA("CornerWedgePart") then return "Corner" end
+	if i:IsA("Part") then
+		local ok, sh = pcall(function() return i.Shape end)
+		if ok then
+			if sh == Enum.PartType.Ball then return "Ball" end
+			if sh == Enum.PartType.Cylinder then return "Cylinder" end
+		end
+		return "Block"
+	end
+	if i:IsA("BasePart") then return "Block" end
+	return "dot"
+end
+
+local ROWH = 24
+local rowN = 0
+local function addRow(inst, depth, text, kind, flat, iconName)
+	rowN += 1
+	if rowN > 600 then return end
+	local isSel = inst ~= nil and inst == selected
+	local row = mk("TextButton", {
+		Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, ROWH), BackgroundColor3 = C.sel,
+		BackgroundTransparency = isSel and 0 or 1, BorderSizePixel = 0, LayoutOrder = rowN,
+	}, exList)
+	local x = 6 + depth * 12
+	local hasKids = (kind == "ws") or (inst ~= nil and kind ~= "static" and #inst:GetChildren() > 0)
+	if hasKids and not flat then
+		local open = (kind == "ws") or expanded[inst]
+		local a = mk("TextButton", {Text = "", BackgroundTransparency = 1, Size = UDim2.fromOffset(20, ROWH), Position = UDim2.fromOffset(x - 4, 0), ZIndex = 2}, row)
+		mk("TextLabel", {
+			Text = open and "▼" or "▶", Font = FONT, TextSize = 9, TextColor3 = isSel and C.white or C.mut,
+			BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1),
+		}, a)
+		a.Activated:Connect(function()
+			if inst then expanded[inst] = not expanded[inst] end
+			scheduleExplorer()
+		end)
+	end
+	local ix = flat and 6 or (x + 16)
+	iconAt(row, iconName or classIcon(inst), 14, ix, 5)
+	mk("TextLabel", {
+		Text = text, Font = FONT, TextSize = 14, TextColor3 = isSel and C.white or C.text, BackgroundTransparency = 1,
+		TextXAlignment = LEFT, TextTruncate = Enum.TextTruncate.AtEnd, Position = UDim2.fromOffset(ix + 20, 0),
+		Size = UDim2.new(1, -(ix + 24), 1, 0),
+	}, row)
+	row.Activated:Connect(function()
+		if kind == "ws" or kind == "static" then return end
+		if moveMode then
+			setMoveMode(false)
+			if inst == project or inst:IsA("Model") or inst:IsA("Folder") then
+				if call("Reparent", {inst = selected, parent = inst}).ok then toast("Movido") end
+			else
+				toast("Destino deve ser Model ou Pasta")
+			end
+			return
+		end
+		if inst == project then expanded[project] = not expanded[project]; scheduleExplorer(); return end
+		selectObj(inst)
+	end)
+end
+local function walk(inst, depth)
+	for _, ch in inst:GetChildren() do
+		addRow(ch, depth, ch.Name, "obj")
+		if expanded[ch] then walk(ch, depth + 1) end
+	end
+end
+function renderExplorer()
+	for _, c in exList:GetChildren() do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	rowN = 0
+	local q = exFilter.Text:lower()
+	if q ~= "" then
+		for _, d in project:GetDescendants() do
+			if d.Name:lower():find(q, 1, true) then addRow(d, 0, d.Name, "obj", true) end
+		end
+		return
+	end
+	addRow(nil, 0, "Workspace", "ws", false, "Workspace")
+	if workspace:FindFirstChild("Baseplate") then addRow(workspace.Baseplate, 1, "Baseplate", "static", false, "Baseplate") end
+	addRow(workspace.Terrain, 1, "Terrain", "static", false, "Terrain")
+	addRow(project, 1, "Project", "obj")
+	if expanded[project] then walk(project, 2) end
+end
+exFilter:GetPropertyChangedSignal("Text"):Connect(function() renderExplorer() end)
+local exDirty = false
+scheduleExplorer = function()
+	if exDirty then return end
+	exDirty = true
+	task.delay(0.1, function()
+		exDirty = false
+		renderExplorer()
+		refreshDocs()
+	end)
+end
+local watched = {}
+local function watch(inst)
+	if watched[inst] then return end
+	watched[inst] = inst:GetPropertyChangedSignal("Name"):Connect(scheduleExplorer)
+end
+for _, d in project:GetDescendants() do watch(d) end
+project.DescendantAdded:Connect(function(d) watch(d); scheduleExplorer() end)
+project.DescendantRemoving:Connect(function(d)
+	if watched[d] then watched[d]:Disconnect(); watched[d] = nil end
+	scheduleExplorer()
+end)
+end
+
+---------------------------------------------------------------- PROPERTIES
+local schedProps
+do
+local pp = content["Props"]
+local pHead = mk("Frame", {Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = C.cat, BorderSizePixel = 0, Visible = false}, pp)
+mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, pHead)
+local pHeadIcon = mk("Frame", {BackgroundTransparency = 1, Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(8, 6)}, pHead)
+local pHeadLbl = lbl(pHead, "", {Position = UDim2.fromOffset(30, 0), Size = UDim2.new(1, -36, 1, 0), RichText = true, TextTruncate = Enum.TextTruncate.AtEnd})
+local pEmpty = lbl(pp, "Nenhum objeto selecionado\nToque em um objeto na viewport ou no Explorer", {
+	Size = UDim2.new(1, -24, 1, 0), Position = UDim2.fromOffset(12, 0), TextWrapped = true, TextXAlignment = CENTER, TextColor3 = C.mut, TextSize = 14,
+})
+local pScroll = vscroll(pp, {Position = UDim2.fromOffset(0, 28), Size = UDim2.new(1, 0, 1, -28), Visible = false})
+vlist(pScroll, 0)
+
+local R = {}
+local cats = {}
+local function category(key, title, order)
+	local f = mk("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = order, Visible = false}, pScroll)
+	vlist(f, 0)
+	local h = mk("TextButton", {Text = "", Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = C.cat, BorderSizePixel = 0, AutoButtonColor = false, LayoutOrder = 0}, f)
+	local arrow = mk("TextLabel", {Text = "▼", Font = FONT, TextSize = 9, TextColor3 = C.mut, BackgroundTransparency = 1, Position = UDim2.fromOffset(4, 0), Size = UDim2.fromOffset(16, 22)}, h)
+	lbl(h, title, {Position = UDim2.fromOffset(22, 0), Size = UDim2.new(1, -26, 1, 0), Font = FONTS, TextSize = 14})
+	mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, h)
+	local body = mk("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1}, f)
+	vlist(body, 0)
+	local cat = {frame = f, body = body, rows = {}, open = true}
+	h.Activated:Connect(function()
+		cat.open = not cat.open
+		body.Visible = cat.open
+		arrow.Text = cat.open and "▼" or "▶"
+	end)
+	cats[key] = cat
+	return cat
+end
+local cData = category("data", "Data", 1)
+local cTrans = category("trans", "Transform", 2)
+local cApp = category("app", "Appearance", 3)
+local cBeh = category("beh", "Behavior", 4)
+local cScript = category("script", "Script", 5)
+local cFine = category("fine", "Ajuste fino", 6)
+
+-- linha de propriedade: rótulo à esquerda, valor à direita
+local function prow(cat, key, order, text, h)
+	local f = mk("Frame", {Size = UDim2.new(1, 0, 0, h or 26), BackgroundTransparency = 1, LayoutOrder = order, Visible = false}, cat.body)
+	mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.rowLine, BorderSizePixel = 0}, f)
+	if text then
+		lbl(f, text, {Position = UDim2.fromOffset(10, 0), Size = UDim2.fromOffset(LW, h or 26), TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd})
+	end
+	local v = mk("Frame", {Position = UDim2.fromOffset(LW + 12, 0), Size = UDim2.new(1, -(LW + 18), 1, 0), BackgroundTransparency = 1}, f)
+	table.insert(cat.rows, f)
+	R[key] = f
+	return f, v
+end
+local function field(v, props)
+	local t = tbox(v, {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 20), TextSize = 14})
+	if props then for k, val in props do t[k] = val end end
+	return t
+end
+local function parseNum(t) local n = tonumber(t); if n ~= n then return nil end return n end
+
+-- Name
+local nameBox
+do
+	local f, v = prow(cData, "name", 1, "Name")
+	nameBox = field(v)
+	nameBox.FocusLost:Connect(function()
+		if selected and nameBox.Text ~= "" then setProps(selected, {Name = nameBox.Text}) end
+		refreshProps()
+	end)
+end
+-- ClassName / Parent (somente leitura)
+local classVal, parentVal
+do
+	local f, v = prow(cData, "class", 2, "ClassName")
+	classVal = lbl(v, "", {Size = UDim2.fromScale(1, 1), TextColor3 = C.mut, TextTruncate = Enum.TextTruncate.AtEnd})
+	local f2, v2 = prow(cData, "parent", 3, "Parent")
+	parentVal = lbl(v2, "", {Size = UDim2.fromScale(1, 1), TextColor3 = C.mut, TextTruncate = Enum.TextTruncate.AtEnd})
+end
+-- vetores (X/Y/Z com marcador de cor do eixo)
+local AXCOL = {RGB(222, 84, 84), RGB(98, 196, 98), RGB(88, 140, 245)}
+local vecBoxes = {}
+local function vecRow(key, order, text, commit)
+	local f, v = prow(cTrans, key, order, text)
+	mk("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder}, v)
+	local bx = {}
+	for i = 1, 3 do
+		bx[i] = tbox(v, {Size = UDim2.new(1 / 3, -3, 0, 20), TextSize = 13, PlaceholderText = ({"X", "Y", "Z"})[i], LayoutOrder = i, TextTruncate = Enum.TextTruncate.AtEnd})
+		bx[i]:FindFirstChildOfClass("UIPadding").PaddingLeft = UDim.new(0, 7)
+		bx[i]:FindFirstChildOfClass("UIPadding").PaddingRight = UDim.new(0, 2)
+		mk("Frame", {Position = UDim2.fromOffset(-7, 0), Size = UDim2.new(0, 2, 1, 0), BackgroundColor3 = AXCOL[i], BorderSizePixel = 0}, bx[i])
+		bx[i].FocusLost:Connect(function()
+			if not selected then return end
+			local a, b, c = parseNum(bx[1].Text), parseNum(bx[2].Text), parseNum(bx[3].Text)
+			if a and b and c then commit(a, b, c) end
+			refreshProps()
+		end)
+	end
+	vecBoxes[key] = bx
+end
+vecRow("pos", 1, "Position", function(x, y, z)
+	local cf = getCF(selected)
+	setProps(selected, {CFrame = CFrame.new(x, y, z) * (cf - cf.Position)})
+end)
+vecRow("ori", 2, "Orientation", function(x, y, z)
+	local cf = getCF(selected)
+	setProps(selected, {CFrame = CFrame.new(cf.Position) * CFrame.fromOrientation(math.rad(x), math.rad(y), math.rad(z))})
+end)
+vecRow("size", 3, "Size", function(x, y, z)
+	setProps(selected, {Size = Vector3.new(x, y, z)})
+end)
+
+-- Color (amostra + hex) e paleta
+local hexBox, swatch
+do
+	local f, v = prow(cApp, "color", 1, "Color")
+	swatch = mk("Frame", {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(26, 20), BackgroundColor3 = C.field, BorderSizePixel = 0}, v)
+	corner(swatch, 2)
+	stroke(swatch, C.fieldLine)
+	hexBox = field(v, {Position = UDim2.new(0, 32, 0.5, 0), Size = UDim2.new(1, -32, 0, 20), PlaceholderText = "#RRGGBB"})
+	hexBox.FocusLost:Connect(function()
+		local h = hexBox.Text:gsub("#", "")
+		if selected and #h == 6 and tonumber(h, 16) then
+			local n = tonumber(h, 16)
+			setProps(selected, {Color = RGB(math.floor(n / 65536) % 256, math.floor(n / 256) % 256, n % 256)})
+		end
+		refreshProps()
+	end)
+	local pal = mk("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 2, Visible = false}, cApp.body)
+	pad(pal, 10, 5, 10, 6)
+	mk("UIGridLayout", {CellSize = UDim2.fromOffset(18, 18), CellPadding = UDim2.fromOffset(4, 4), SortOrder = Enum.SortOrder.LayoutOrder}, pal)
+	local colors = {RGB(255, 255, 255), RGB(163, 162, 165), RGB(70, 70, 75), RGB(17, 17, 17), RGB(196, 40, 28), RGB(218, 133, 65), RGB(245, 205, 48), RGB(75, 151, 75),
+		RGB(40, 127, 71), RGB(13, 105, 172), RGB(52, 142, 255), RGB(98, 71, 170), RGB(180, 128, 255), RGB(255, 102, 204), RGB(124, 92, 70), RGB(215, 197, 154)}
+	for i, col in colors do
+		local b = mk("TextButton", {Text = "", BackgroundColor3 = col, BorderSizePixel = 0, LayoutOrder = i, AutoButtonColor = false}, pal)
+		corner(b, 2)
+		stroke(b, C.line)
+		b.Activated:Connect(function() if selected then setProps(selected, {Color = col}) end end)
+	end
+	table.insert(cApp.rows, pal)
+	R.pal = pal
+end
+-- Material (lista suspensa)
+local matBtn, matTxt
+do
+	local f, v = prow(cApp, "mat", 3, "Material")
+	matBtn = mk("TextButton", {
+		Text = "", AutoButtonColor = false, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 20),
+		BackgroundColor3 = C.field, BorderSizePixel = 0,
+	}, v)
+	corner(matBtn, 2)
+	stroke(matBtn, C.fieldLine)
+	matTxt = lbl(matBtn, "Plastic", {Position = UDim2.fromOffset(6, 0), Size = UDim2.new(1, -24, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd})
+	mk("TextLabel", {Text = "▼", Font = FONT, TextSize = 8, TextColor3 = C.mut, BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -4, 0, 0), Size = UDim2.fromOffset(14, 20)}, matBtn)
+	matBtn.Activated:Connect(function()
+		if not selected or not selected:IsA("BasePart") then return end
+		pick("Material", {"Plastic", "SmoothPlastic", "Wood", "WoodPlanks", "Brick", "Cobblestone", "Concrete", "Metal", "CorrodedMetal", "DiamondPlate", "Foil", "Grass", "Sand", "Ice", "Neon", "Glass", "Marble", "Granite", "Fabric", "Slate", "Pebble", "Asphalt"}, function(val)
+			setProps(selected, {Material = val})
+		end)
+	end)
+end
+-- Transparency
+local trBox
+do
+	local f, v = prow(cApp, "tr", 4, "Transparency")
+	trBox = field(v)
+	trBox.FocusLost:Connect(function()
+		local n = parseNum(trBox.Text)
+		if selected and n then setProps(selected, {Transparency = n}) end
+		refreshProps()
+	end)
+end
+-- caixas de seleção
+local function checkRow(cat, key, order, text, onToggle)
+	local f, v = prow(cat, key, order, text)
+	local box = mk("Frame", {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(16, 16), BackgroundColor3 = C.field, BorderSizePixel = 0}, v)
+	corner(box, 2)
+	local st = stroke(box, C.fieldLine)
+	local fill = mk("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(8, 8), BackgroundColor3 = C.acc, BorderSizePixel = 0, Visible = false}, box)
+	corner(fill, 1)
+	local hit = mk("TextButton", {Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 3}, f)
+	hit.Activated:Connect(onToggle)
+	return function(on) fill.Visible = on; st.Color = on and C.acc or C.fieldLine end
+end
+local setAnc = checkRow(cBeh, "anc", 1, "Anchored", function() if selected then setProps(selected, {Anchored = not selected.Anchored}) end end)
+local setCol = checkRow(cBeh, "col", 2, "CanCollide", function() if selected then setProps(selected, {CanCollide = not selected.CanCollide}) end end)
+-- script
+do
+	local f, v = prow(cScript, "doc", 1, nil, 34)
+	local b = btn(f, "Abrir no Script Editor", function() if isDoc(selected) then openDoc(selected); openPanel("Script") end end, {Size = UDim2.new(1, -20, 0, 24), Position = UDim2.fromOffset(10, 5), BackgroundColor3 = C.btnOn})
+	v:Destroy()
+end
+-- ajuste fino (nudge)
+local nudgeLbl
+do
+	local f, v = prow(cFine, "nudge", 1, nil, 56)
+	v:Destroy()
+	nudgeLbl = lbl(f, "", {Position = UDim2.fromOffset(10, 3), Size = UDim2.new(1, -20, 0, 18), TextSize = 13, TextColor3 = C.mut})
+	local g = mk("Frame", {Position = UDim2.fromOffset(10, 24), Size = UDim2.new(1, -20, 0, 26), BackgroundTransparency = 1}, f)
+	mk("UIListLayout", {FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}, g)
+	local function nudge(axis, sign)
+		local s = selected
+		if not s or isDoc(s) or s:IsA("Folder") then return end
+		local vv = ({Vector3.xAxis, Vector3.yAxis, Vector3.zAxis})[axis] * sign
+		local cf = getCF(s)
+		if tool == "Rotate" then
+			setProps(s, {CFrame = CFrame.new(cf.Position) * CFrame.fromAxisAngle(vv, math.rad(RSNAP[snapI])) * (cf - cf.Position)})
+		elseif tool == "Scale" then
+			if not s:IsA("BasePart") then return toast("Escala só para Parts") end
+			local ns = s.Size + vv * MSNAP[snapI]
+			setProps(s, {Size = Vector3.new(math.max(0.2, math.abs(ns.X)), math.max(0.2, math.abs(ns.Y)), math.max(0.2, math.abs(ns.Z)))})
+		else
+			setProps(s, {CFrame = cf + vv * MSNAP[snapI]})
+		end
+	end
+	for i, d in {{1, -1, "-X"}, {1, 1, "+X"}, {2, -1, "-Y"}, {2, 1, "+Y"}, {3, -1, "-Z"}, {3, 1, "+Z"}} do
+		btn(g, d[3], function() nudge(d[1], d[2]) end, {Size = UDim2.new(1 / 6, -3, 1, 0), TextSize = 13, LayoutOrder = i, TextColor3 = AXCOL[d[1]]})
+	end
+end
+
+local function setBox(box, text) if not box:IsFocused() then box.Text = text end end
+local function setVec(key, v)
+	local bx = vecBoxes[key]
+	setBox(bx[1], fmt(v.X)); setBox(bx[2], fmt(v.Y)); setBox(bx[3], fmt(v.Z))
+end
+local lastHeadSel, lastHeadIcon = nil, nil
+refreshProps = function()
+	local s = selected
+	local isP = s ~= nil and s:IsA("BasePart")
+	local isM = s ~= nil and s:IsA("Model")
+	local doc = isDoc(s)
+	pEmpty.Visible = s == nil
+	pHead.Visible = s ~= nil
+	pScroll.Visible = s ~= nil
+	pScroll.Position = UDim2.fromOffset(0, 28)
+	if not s then return end
+	-- cabeçalho
+	pHeadLbl.Text = "<b>" .. esc(s.Name) .. "</b>   <font color=\"#8a8a8a\">" .. s.ClassName .. "</font>"
+	local ic = classIcon(s)
+	if ic ~= lastHeadIcon then
+		for _, c in pHeadIcon:GetChildren() do c:Destroy() end
+		drawIcon(pHeadIcon, ic, 16)
+		lastHeadIcon = ic
+	end
+	-- visibilidade das linhas
+	R.name.Visible = true
+	R.class.Visible = true
+	R.parent.Visible = true
+	R.pos.Visible = isP or isM
+	R.ori.Visible = isP or isM
+	R.size.Visible = isP
+	R.color.Visible = isP
+	R.pal.Visible = isP
+	R.mat.Visible = isP
+	R.tr.Visible = isP
+	R.anc.Visible = isP
+	R.col.Visible = isP
+	R.doc.Visible = doc
+	R.nudge.Visible = isP or isM
+	for _, cat in cats do
+		local any = false
+		for _, r in cat.rows do if r.Visible then any = true; break end end
+		cat.frame.Visible = any
+	end
+	-- valores
+	setBox(nameBox, s.Name)
+	classVal.Text = s.ClassName
+	parentVal.Text = s.Parent and s.Parent.Name or "nil"
+	nudgeLbl.Text = "Ajuste fino: " .. (tool == "Rotate" and ("girar " .. RSNAP[snapI] .. "°") or (tool == "Scale" and ("escala " .. MSNAP[snapI]) or ("mover " .. MSNAP[snapI])))
+	if isP or isM then
+		local cf = getCF(s)
+		setVec("pos", cf.Position)
+		local rx, ry, rz = cf:ToOrientation()
+		setVec("ori", Vector3.new(math.deg(rx), math.deg(ry), math.deg(rz)))
+	end
+	if isP then
+		setVec("size", s.Size)
+		swatch.BackgroundColor3 = s.Color
+		setBox(hexBox, string.format("#%02X%02X%02X", math.floor(s.Color.R * 255 + 0.5), math.floor(s.Color.G * 255 + 0.5), math.floor(s.Color.B * 255 + 0.5)))
+		matTxt.Text = s.Material.Name
+		setBox(trBox, fmt(s.Transparency))
+		setAnc(s.Anchored)
+		setCol(s.CanCollide)
+	end
+end
+local propDirty = false
+function schedProps()
+	if propDirty then return end
+	propDirty = true
+	task.delay(0.05, function() propDirty = false; refreshProps() end)
+end
+end
+
+---------------------------------------------------------------- TOOLBOX
+do
+local tbx = content["Toolbox"]
+local TB = {
+	{"Block", "Bloco", "Básico"}, {"Ball", "Esfera", "Básico"}, {"Cylinder", "Cilindro", "Básico"},
+	{"Wedge", "Cunha", "Básico"}, {"Corner", "Cunha canto", "Básico"}, {"Floor", "Chão", "Básico"},
+	{"Wall", "Parede", "Básico"}, {"Neon", "Neon", "Básico"}, {"Crate", "Caixa", "Básico"},
+	{"House", "Casa", "Modelos"}, {"Tree", "Árvore", "Modelos"}, {"Tower", "Torre", "Modelos"},
+	{"Bridge", "Ponte", "Modelos"}, {"Fence", "Cerca", "Modelos"}, {"Lamp", "Poste de luz", "Modelos"},
+	{"Campfire", "Fogueira", "Modelos"}, {"Stairs", "Escada", "Modelos"},
+	{"Folder", "Pasta", "Organização"}, {"Model", "Model vazio", "Organização"},
+	{"Script", "Script", "Organização"}, {"LocalScript", "LocalScript", "Organização"}, {"ModuleScript", "ModuleScript", "Organização"},
+}
+local tbCat = "Todos"
+local tbSearchRow = mk("Frame", {Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1}, tbx)
+pad(tbSearchRow, 5, 4, 5, 3)
+local tbSearch = tbox(tbSearchRow, {Size = UDim2.fromScale(1, 1), PlaceholderText = "Buscar na Toolbox...", TextSize = 13})
+iconAt(tbSearch, "search", 12, -16, 3, C.mut)
+do
+	local p = tbSearch:FindFirstChildOfClass("UIPadding")
+	if p then p.PaddingLeft = UDim.new(0, 22) end
+end
+local catBar = hscroll(tbx, {Position = UDim2.fromOffset(0, 30), Size = UDim2.new(1, 0, 0, 26)})
+catBar.BackgroundTransparency = 0
+catBar.BackgroundColor3 = C.head
+pad(catBar, 4, 0, 4, 0)
+mk("Frame", {Position = UDim2.fromOffset(0, 56), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, tbx)
+local tbGrid = vscroll(tbx, {Position = UDim2.fromOffset(0, 57), Size = UDim2.new(1, 0, 1, -57)})
+pad(tbGrid, 6, 6, 6, 6)
+local tbLayout = mk("UIGridLayout", {CellSize = UDim2.fromOffset(76, 66), CellPadding = UDim2.fromOffset(5, 5), SortOrder = Enum.SortOrder.LayoutOrder}, tbGrid)
+local catTabs = {}
+local function updCatTabs()
+	for name, t in catTabs do
+		local on = name == tbCat
+		t.btn.TextColor3 = on and C.white or C.mut
+		t.line.Visible = on
+	end
+end
+local function renderToolbox()
+	for _, c in tbGrid:GetChildren() do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	local w = math.max(120, tbGrid.AbsoluteSize.X - 12)
+	local cols = math.max(2, math.floor((w + 5) / 80))
+	local cw = math.floor((w - (cols - 1) * 5) / cols)
+	tbLayout.CellSize = UDim2.fromOffset(cw, 66)
+	local q = tbSearch.Text:lower()
+	for i, it in TB do
+		if (tbCat == "Todos" or tbCat == it[3]) and (q == "" or it[2]:lower():find(q, 1, true)) then
+			local tile = mk("TextButton", {Text = "", AutoButtonColor = false, BackgroundColor3 = RGB(50, 50, 50), BorderSizePixel = 0, LayoutOrder = i}, tbGrid)
+			corner(tile, 3)
+			stroke(tile, RGB(68, 68, 68))
+			fx(tile, false)
+			tile:SetAttribute("Base", RGB(50, 50, 50))
+			tile.BackgroundColor3 = RGB(50, 50, 50)
+			iconAt(tile, it[1], 28, math.floor((cw - 28) / 2), 6)
+			mk("TextLabel", {
+				Text = it[2], Font = FONT, TextSize = 12, TextColor3 = C.text, BackgroundTransparency = 1, TextWrapped = true,
+				Position = UDim2.fromOffset(2, 38), Size = UDim2.new(1, -4, 0, 26), TextYAlignment = Enum.TextYAlignment.Top,
+			}, tile)
+			tile.Activated:Connect(function() createObject(it[1]) end)
+		end
+	end
+end
+for ci, cname in {"Todos", "Básico", "Modelos", "Organização"} do
+	local b = mk("TextButton", {LayoutOrder = ci, Text = cname, Font = FONTS, TextSize = 13, TextColor3 = C.mut, BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, BorderSizePixel = 0, AutoButtonColor = false}, catBar)
+	pad(b, 8, 0, 8, 0)
+	local ln = mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = C.acc, BorderSizePixel = 0, Visible = false}, b)
+	catTabs[cname] = {btn = b, line = ln}
+	b.Activated:Connect(function() tbCat = cname; updCatTabs(); renderToolbox() end)
+end
+tbSearch:GetPropertyChangedSignal("Text"):Connect(renderToolbox)
+do
+	local pending = false
+	tbGrid:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		if pending then return end
+		pending = true
+		task.defer(function() pending = false; renderToolbox() end)
+	end)
+end
+updCatTabs()
+renderToolbox()
+
+end
+
+---------------------------------------------------------------- SCRIPT EDITOR
+do
+local sc = content["Script"]
+local docBar = hscroll(sc, {Size = UDim2.new(1, 0, 0, 26)})
+docBar.BackgroundTransparency = 0
+docBar.BackgroundColor3 = C.head
+local actBar = hscroll(sc, {Position = UDim2.fromOffset(0, 26), Size = UDim2.new(1, 0, 0, 28)})
+actBar.BackgroundTransparency = 0
+actBar.BackgroundColor3 = C.tool
+pad(actBar, 4, 0, 4, 0)
+mk("Frame", {Position = UDim2.fromOffset(0, 54), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, sc)
+local edInfo = lbl(sc, "Nenhum script aberto. Scripts são apenas guardados como texto (não executam aqui).", {
+	AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 18), TextSize = 12, TextColor3 = C.mut,
+	BackgroundTransparency = 0, TextTruncate = Enum.TextTruncate.AtEnd,
+})
+edInfo.BackgroundColor3 = C.head
+pad(edInfo, 8, 0, 8, 0)
+local edScroll = mk("ScrollingFrame", {
+	Position = UDim2.fromOffset(0, 55), Size = UDim2.new(1, 0, 1, -73), BackgroundColor3 = C.editor, BorderSizePixel = 0,
+	ScrollBarThickness = 5, ScrollBarImageColor3 = RGB(100, 100, 100), CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.XY,
+	ScrollingDirection = Enum.ScrollingDirection.XY, Active = true,
+}, sc)
+local lineNums = mk("TextLabel", {
+	Text = "1", Font = FONTC, TextSize = 14, TextColor3 = RGB(104, 104, 104), BackgroundTransparency = 1, Size = UDim2.new(0, 34, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y, TextXAlignment = RIGHT, TextYAlignment = Enum.TextYAlignment.Top,
+}, edScroll)
+local edBox = mk("TextBox", {
+	Text = "", Font = FONTC, TextSize = 14, TextColor3 = C.text, BackgroundTransparency = 1, MultiLine = true, ClearTextOnFocus = false,
+	TextXAlignment = LEFT, TextYAlignment = Enum.TextYAlignment.Top, Position = UDim2.fromOffset(42, 0), Size = UDim2.fromOffset(400, 200),
+	AutomaticSize = Enum.AutomaticSize.XY, TextWrapped = false, PlaceholderText = "Crie ou selecione um script...", PlaceholderColor3 = C.mut,
+	TextEditable = false,
+}, edScroll)
+local currentDoc = nil
+local lastCursor = nil
+edBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local n = 1
+	for _ in edBox.Text:gmatch("\n") do n += 1 end
+	n = math.min(n, 3000)
+	local t = table.create(n)
+	for i = 1, n do t[i] = tostring(i) end
+	lineNums.Text = table.concat(t, "\n")
+end)
+edBox:GetPropertyChangedSignal("CursorPosition"):Connect(function()
+	if edBox.CursorPosition > 0 then lastCursor = edBox.CursorPosition end
+end)
+local function saveDoc()
+	if not currentDoc or not currentDoc:IsDescendantOf(project) then return toast("Nenhum script aberto") end
+	if setProps(currentDoc, {Source = edBox.Text}) then toast("Script salvo") end
+end
+edBox.FocusLost:Connect(function()
+	if currentDoc and currentDoc:IsDescendantOf(project) and edBox.Text ~= currentDoc.Value then setProps(currentDoc, {Source = edBox.Text}) end
+end)
+openDoc = function(d)
+	if not isDoc(d) then return end
+	currentDoc = d
+	edBox.TextEditable = true
+	edBox.Text = d.Value
+	lastCursor = nil
+	edInfo.Text = d.Name .. " (" .. tostring(d:GetAttribute("Kind")) .. ") - guardado como texto, não é executado."
+	refreshDocs()
+end
+local function insertText(s)
+	if not currentDoc then return toast("Abra um script primeiro") end
+	local txt = edBox.Text
+	local pos = lastCursor or (#txt + 1)
+	pos = math.clamp(pos, 1, #txt + 1)
+	edBox.Text = txt:sub(1, pos - 1) .. s .. txt:sub(pos)
+	lastCursor = pos + #s
+end
+local function newDoc(kind) createObject(kind) end
+local function abtn(text, cb) return chip(actBar, text, cb, 22) end
+do
+	local sv = ibtn(actBar, "save", saveDoc, 28, 22, 14)
+	sv.LayoutOrder = 0
+end
+abtn("+ Script", function() newDoc("Script") end)
+abtn("+ Local", function() newDoc("LocalScript") end)
+abtn("+ Module", function() newDoc("ModuleScript") end)
+abtn("Tab", function() insertText("\t") end)
+abtn("Snippets", function()
+	pick("Inserir trecho", {
+		{"print", 'print("")'},
+		{"for in", "for i, v in ipairs(t) do\n\t\nend"},
+		{"if", "if  then\n\t\nend"},
+		{"function", "local function name()\n\t\nend"},
+		{"Touched", "part.Touched:Connect(function(hit)\n\t\nend)"},
+		{"GetService", 'local Players = game:GetService("Players")'},
+		{"RemoteEvent", 'local remote = game.ReplicatedStorage:WaitForChild("Remote")\nremote.OnServerEvent:Connect(function(player)\n\t\nend)'},
+	}, insertText)
+end)
+abtn("Limpar", function() if currentDoc then edBox.Text = "" end end)
+refreshDocs = function()
+	for _, c in docBar:GetChildren() do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	if currentDoc and not currentDoc:IsDescendantOf(project) then
+		currentDoc = nil
+		edBox.Text = ""
+		edBox.TextEditable = false
+		edInfo.Text = "Nenhum script aberto. Scripts são apenas guardados como texto (não executam aqui)."
+	end
+	local di = 0
+	for _, d in project:GetDescendants() do
+		if isDoc(d) then
+			di += 1
+			local active = d == currentDoc
+			local b = mk("TextButton", {
+				LayoutOrder = di, Text = d.Name, Font = FONT, TextSize = 13, TextColor3 = active and C.white or C.mut, BackgroundColor3 = active and C.editor or C.head,
+				BackgroundTransparency = active and 0 or 1, Size = UDim2.fromOffset(0, 26), AutomaticSize = Enum.AutomaticSize.X, BorderSizePixel = 0, AutoButtonColor = false,
+			}, docBar)
+			pad(b, 10, 0, 10, 0)
+			if active then
+				mk("Frame", {Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = C.acc, BorderSizePixel = 0}, b)
+			end
+			b.Activated:Connect(function() openDoc(d) end)
+		end
+	end
+end
+
+end
+
+local applyTerrain
+---------------------------------------------------------------- TERRAIN
+do
+local tr = content["Terreno"]
+local trScroll = vscroll(tr, {Size = UDim2.new(1, 0, 1, 0)})
+vlist(trScroll, 0)
+local function sect(text, order)
+	local h = mk("Frame", {Size = UDim2.new(1, 0, 0, 22), BackgroundColor3 = C.cat, BorderSizePixel = 0, LayoutOrder = order}, trScroll)
+	lbl(h, text, {Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -14, 1, 0), Font = FONTS})
+	mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, h)
+end
+local function trow(order, text, h)
+	local f = mk("Frame", {Size = UDim2.new(1, 0, 0, h or 26), BackgroundTransparency = 1, LayoutOrder = order}, trScroll)
+	mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.rowLine, BorderSizePixel = 0}, f)
+	if text then lbl(f, text, {Position = UDim2.fromOffset(10, 0), Size = UDim2.fromOffset(LW, h or 26)}) end
+	local v = mk("Frame", {Position = UDim2.fromOffset(LW + 12, 0), Size = UDim2.new(1, -(LW + 18), 1, 0), BackgroundTransparency = 1}, f)
+	return f, v
+end
+local terrModeBtns, terrBiomeBtns = {}, {}
+local infoLbl
+local function updModeLbl()
+	for k, b in terrModeBtns do setOn(b, tMode == k) end
+	for k, b in terrBiomeBtns do setOn(b, tMode == "Biome" and tBiome == k) end
+	if infoLbl then
+		infoLbl.Text = "Modo: " .. (tMode == "Biome" and ("Bioma " .. tBiome) or tMode) .. "  |  Raio " .. tRad .. "  |  " .. tMat
+	end
+end
+local function tgrid(order, items, store, cb)
+	local g = mk("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = order}, trScroll)
+	pad(g, 8, 6, 8, 6)
+	mk("UIGridLayout", {CellSize = UDim2.new(1 / 3, -4, 0, 26), CellPadding = UDim2.fromOffset(4, 4), SortOrder = Enum.SortOrder.LayoutOrder}, g)
+	for i, it in items do
+		local b = btn(g, it[1], function() cb(it[2]) end, {Size = UDim2.fromScale(1, 1), LayoutOrder = i, TextSize = 13})
+		store[it[2]] = b
+	end
+end
+sect("Ferramentas", 1)
+tgrid(2, {{"Colina", "Hill"}, {"Montanha", "Mountain"}, {"Nivelar", "Flatten"}, {"Lago", "Lake"}, {"Pintar", "Paint"}, {"Apagar", "Erase"}}, terrModeBtns, function(m) tMode = m; updModeLbl() end)
+sect("Biomas", 3)
+tgrid(4, {{"Pradaria", "Pradaria"}, {"Deserto", "Deserto"}, {"Neve", "Neve"}, {"Floresta", "Floresta"}, {"Oceano", "Oceano"}}, terrBiomeBtns, function(b) tMode = "Biome"; tBiome = b; updModeLbl() end)
+sect("Pincel", 5)
+-- pincel ligado/desligado
+do
+	local f, v = trow(6, "Brush")
+	local box = mk("Frame", {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(16, 16), BackgroundColor3 = C.field, BorderSizePixel = 0}, v)
+	corner(box, 2)
+	local st = stroke(box, C.fieldLine)
+	local fill = mk("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(8, 8), BackgroundColor3 = C.acc, BorderSizePixel = 0, Visible = false}, box)
+	corner(fill, 1)
+	lbl(v, "toque no mapa para aplicar", {Position = UDim2.fromOffset(24, 0), Size = UDim2.new(1, -24, 1, 0), TextSize = 12, TextColor3 = C.mut, TextTruncate = Enum.TextTruncate.AtEnd})
+	local hit = mk("TextButton", {Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 3}, f)
+	hit.Activated:Connect(function()
+		brushOn = not brushOn
+		fill.Visible = brushOn
+		st.Color = brushOn and C.acc or C.fieldLine
+		if brushOn then selectObj(nil); toast("Pincel de terreno LIGADO") else toast("Pincel de terreno desligado") end
+	end)
+end
+-- raio
+do
+	local f, v = trow(7, "Raio")
+	local val
+	local function upd() val.Text = tostring(tRad); updModeLbl() end
+	local m = btn(v, "−", function() tRad = math.max(4, tRad - 4); upd() end, {AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(28, 20), TextSize = 16})
+	val = lbl(v, tostring(tRad), {Position = UDim2.fromOffset(32, 0), Size = UDim2.new(1, -64, 1, 0), TextXAlignment = CENTER})
+	local p = btn(v, "+", function() tRad = math.min(64, tRad + 4); upd() end, {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.fromScale(1, 0.5), Size = UDim2.fromOffset(28, 20), TextSize = 16})
+end
+-- material
+local trMatTxt
+do
+	local f, v = trow(8, "Material")
+	local b = mk("TextButton", {Text = "", AutoButtonColor = false, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 20), BackgroundColor3 = C.field, BorderSizePixel = 0}, v)
+	corner(b, 2)
+	stroke(b, C.fieldLine)
+	trMatTxt = lbl(b, tMat, {Position = UDim2.fromOffset(6, 0), Size = UDim2.new(1, -24, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd})
+	mk("TextLabel", {Text = "▼", Font = FONT, TextSize = 8, TextColor3 = C.mut, BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -4, 0, 0), Size = UDim2.fromOffset(14, 20)}, b)
+	b.Activated:Connect(function()
+		pick("Material do terreno", {"Grass", "Ground", "Sand", "Sandstone", "Rock", "Basalt", "Mud", "Snow", "Ice", "Glacier", "Slate", "LeafyGrass", "Limestone", "Salt", "Pavement", "Asphalt", "Cobblestone"}, function(m)
+			tMat = m
+			trMatTxt.Text = m
+			updModeLbl()
+		end)
+	end)
+end
+function applyTerrain(pos)
+	local r = call("Terrain", {mode = tMode, biome = tBiome, pos = pos, radius = tRad, material = tMat})
+	if r.ok then toast("Terreno atualizado") end
+end
+sect("Ações", 9)
+do
+	local f = mk("Frame", {Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 10}, trScroll)
+	pad(f, 8, 8, 8, 8)
+	vlist(f, 6)
+	btn(f, "Aplicar no centro da tela", function()
+		local vs = gui.AbsoluteSize
+		local ray = workspace.CurrentCamera:ScreenPointToRay(vs.X / 2, vs.Y / 2)
+		local res = workspace:Raycast(ray.Origin, ray.Direction * 3000)
+		local p
+		if res then p = res.Position elseif ray.Direction.Y < 0 then p = ray.Origin + ray.Direction * (-ray.Origin.Y / ray.Direction.Y) else return toast("Aponte a câmera para o chão") end
+		applyTerrain(p)
+	end, {Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 1, BackgroundColor3 = C.btnOn})
+	local clearArm = false
+	btn(f, "Limpar todo o terreno (toque 2x)", function()
+		if not clearArm then
+			clearArm = true
+			toast("Toque de novo para confirmar (sem desfazer)")
+			task.delay(3, function() clearArm = false end)
+			return
+		end
+		clearArm = false
+		if call("TerrainClear").ok then toast("Terreno limpo") end
+	end, {Size = UDim2.new(1, 0, 0, 26), LayoutOrder = 2, BackgroundColor3 = C.danger})
+	infoLbl = lbl(f, "", {Size = UDim2.new(1, 0, 0, 18), TextSize = 12, TextColor3 = C.mut, LayoutOrder = 3, TextTruncate = Enum.TextTruncate.AtEnd})
+end
+updModeLbl()
+
+end
+
+---------------------------------------------------------------- PROJECTS
+do
+local pj = content["Projetos"]
+local pjTop = mk("Frame", {Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1}, pj)
+pad(pjTop, 5, 4, 5, 3)
+local pjName = tbox(pjTop, {Size = UDim2.fromScale(1, 1), PlaceholderText = "Nome do projeto", TextSize = 13})
+local pjBar = hscroll(pj, {Position = UDim2.fromOffset(0, 32), Size = UDim2.new(1, 0, 0, 28)})
+pad(pjBar, 5, 0, 5, 0)
+mk("Frame", {Position = UDim2.fromOffset(0, 60), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0}, pj)
+local pjList = vscroll(pj, {Position = UDim2.fromOffset(0, 61), Size = UDim2.new(1, 0, 1, -81)})
+vlist(pjList, 0)
+local pjNote = lbl(pj, "", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 20), TextSize = 12, TextColor3 = C.mut, BackgroundTransparency = 0, TextTruncate = Enum.TextTruncate.AtEnd})
+pjNote.BackgroundColor3 = C.head
+pad(pjNote, 8, 0, 8, 0)
+local selProj = nil
+refreshProjects = function()
+	local r = call("ProjList")
+	if not r.ok then return end
+	if r.current then setProjectName(r.current) end
+	pjNote.Text = r.cloud and "Armazenamento: DataStore (nuvem). Terreno não é salvo." or "Sem DataStore: salvo só nesta sessão (ative API Services)."
+	for _, c in pjList:GetChildren() do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	for i, p in r.list do
+		local on = p.name == selProj
+		local row = mk("TextButton", {
+			Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = C.sel, BackgroundTransparency = on and 0 or 1,
+			BorderSizePixel = 0, LayoutOrder = i,
+		}, pjList)
+		iconAt(row, "Folder", 14, 8, 6)
+		mk("TextLabel", {
+			Text = p.name, Font = FONT, TextSize = 14, TextColor3 = on and C.white or C.text, BackgroundTransparency = 1, TextXAlignment = LEFT,
+			TextTruncate = Enum.TextTruncate.AtEnd, Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -118, 1, 0),
+		}, row)
+		mk("TextLabel", {
+			Text = p.n .. " obj  " .. os.date("%d/%m %H:%M", p.t), Font = FONT, TextSize = 12, TextColor3 = on and RGB(200, 220, 245) or C.mut,
+			BackgroundTransparency = 1, TextXAlignment = RIGHT, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 0), Size = UDim2.fromOffset(90, 26),
+		}, row)
+		mk("Frame", {AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.rowLine, BorderSizePixel = 0}, row)
+		row.Activated:Connect(function() selProj = p.name; pjName.Text = p.name; refreshProjects() end)
+	end
+end
+saveProject = function(fromMenu)
+	local name
+	if fromMenu then name = currentProject or "Projeto 1" else name = pjName.Text ~= "" and pjName.Text or currentProject or "Projeto 1" end
+	local r = call("ProjSave", {name = name})
+	if r.ok then
+		setProjectName(name); selProj = name
+		toast(r.cloud and "Salvo na nuvem" or "Salvo (somente nesta sessão)")
+		refreshProjects()
+	end
+end
+local function pbtn(text, cb) return chip(pjBar, text, cb, 22) end
+pbtn("Novo", function()
+	confirm("Criar projeto novo? (apaga a cena atual)", function()
+		if call("ProjNew").ok then selectObj(nil); setProjectName(nil); toast("Projeto novo") end
+	end)
+end)
+pbtn("Salvar", function() saveProject(false) end)
+pbtn("Carregar", function()
+	if not selProj then return toast("Selecione um projeto na lista") end
+	confirm("Carregar '" .. selProj .. "'? (substitui a cena)", function()
+		local r = call("ProjLoad", {name = selProj})
+		if r.ok then selectObj(nil); setProjectName(r.name); toast("Projeto carregado") end
+	end)
+end)
+pbtn("Renomear", function()
+	if not selProj then return toast("Selecione um projeto na lista") end
+	local r = call("ProjRename", {old = selProj, new = pjName.Text})
+	if r.ok then
+		if currentProject == selProj then setProjectName(r.name) end
+		selProj = r.name; toast("Renomeado"); refreshProjects()
+	end
+end)
+pbtn("Duplicar", function()
+	if not selProj then return toast("Selecione um projeto na lista") end
+	if call("ProjDup", {name = selProj}).ok then toast("Duplicado"); refreshProjects() end
+end)
+pbtn("Excluir", function()
+	if not selProj then return toast("Selecione um projeto na lista") end
+	confirm("Excluir '" .. selProj .. "'?", function()
+		if call("ProjDelete", {name = selProj}).ok then selProj = nil; toast("Excluído"); refreshProjects() end
+	end)
+end)
+end
+---------------------------------------------------------------- GIZMOS e seleção
+local selBox = mk("SelectionBox", {Color3 = RGB(0, 170, 255), LineThickness = 0.04, SurfaceTransparency = 0.88, SurfaceColor3 = RGB(0, 170, 255)}, pg)
+local proxy = mk("Part", {Name = "StudioProxy", Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, Transparency = 1, Size = Vector3.new(1, 1, 1)}, workspace)
+local moveH = mk("Handles", {Style = Enum.HandlesStyle.Movement, Color3 = RGB(255, 200, 0)}, pg)
+local sizeH = mk("Handles", {Style = Enum.HandlesStyle.Resize, Color3 = RGB(60, 220, 120)}, pg)
+local rotH = mk("ArcHandles", {Color3 = RGB(120, 160, 255)}, pg)
+
+local function targetPart()
+	if not selected then return nil end
+	if selected:IsA("BasePart") then return selected end
+	if selected:IsA("Model") then
+		local ok, cf, sz = pcall(function() return selected:GetBoundingBox() end)
+		if ok and sz and sz.Magnitude > 0 then
+			proxy.CFrame = cf
+			proxy.Size = sz
+			return proxy
+		end
+	end
+	return nil
+end
+updateGizmo = function()
+	moveH.Adornee = nil; sizeH.Adornee = nil; rotH.Adornee = nil
+	if drag then return end
+	local tp = targetPart()
+	if not tp then return end
+	if tool == "Move" then moveH.Adornee = tp
+	elseif tool == "Scale" and selected:IsA("BasePart") then sizeH.Adornee = tp
+	elseif tool == "Rotate" then rotH.Adornee = tp end
+end
+
+local selConn
+selectObj = function(inst)
+	if inst and not (inst ~= project and inst:IsDescendantOf(project)) then inst = nil end
+	selected = inst
+	selBox.Adornee = inst
+	if selConn then selConn:Disconnect(); selConn = nil end
+	if inst then selConn = inst.Changed:Connect(schedProps) end
+	updateGizmo()
+	scheduleExplorer()
+	refreshProps()
+	if isDoc(inst) then openDoc(inst) end
+end
+
+local function beginDrag()
+	if not selected then return end
+	lastHandle = os.clock()
+	local isP = selected:IsA("BasePart")
+	drag = {cf = getCF(selected), size = isP and selected.Size or nil, base = isP and selected.CFrame or proxy.CFrame}
+end
+local function applyBase(nb)
+	local s = selected
+	if not s or not drag then return end
+	if s:IsA("BasePart") then
+		s.CFrame = nb
+	else
+		s:PivotTo(nb * drag.base:Inverse() * drag.cf)
+		proxy.CFrame = nb
+	end
+end
+local function commit()
+	lastHandle = os.clock()
+	local d = drag
+	local s = selected
+	drag = nil
+	if not d or not s then return end
+	local props
+	if s:IsA("BasePart") then
+		props = {CFrame = s.CFrame}
+		if d.scaled then props.Size = s.Size end
+	else
+		props = {CFrame = s:GetPivot()}
+	end
+	if not setProps(s, props) then
+		if s:IsA("BasePart") then
+			if d.size then s.Size = d.size end
+			s.CFrame = d.cf
+		else
+			s:PivotTo(d.cf)
+		end
+	end
+	updateGizmo()
+	refreshProps()
+end
+moveH.MouseButton1Down:Connect(beginDrag)
+moveH.MouseButton1Up:Connect(commit)
+moveH.MouseDrag:Connect(function(face, dist)
+	if not drag then return end
+	applyBase(drag.base * CFrame.new(Vector3.FromNormalId(face) * snapv(dist, MSNAP[snapI])))
+end)
+sizeH.MouseButton1Down:Connect(beginDrag)
+sizeH.MouseButton1Up:Connect(commit)
+sizeH.MouseDrag:Connect(function(face, dist)
+	if not drag or not drag.size or not selected then return end
+	local n = Vector3.FromNormalId(face)
+	local ax = Vector3.new(math.abs(n.X), math.abs(n.Y), math.abs(n.Z))
+	local d = snapv(dist, MSNAP[snapI])
+	local cur = drag.size.X * ax.X + drag.size.Y * ax.Y + drag.size.Z * ax.Z
+	if cur + d < 0.2 then d = 0.2 - cur end
+	selected.Size = drag.size + ax * d
+	selected.CFrame = drag.base * CFrame.new(n * d / 2)
+	drag.scaled = true
+end)
+rotH.MouseButton1Down:Connect(beginDrag)
+rotH.MouseButton1Up:Connect(commit)
+rotH.MouseDrag:Connect(function(axis, angle)
+	if not drag then return end
+	local a = math.rad(snapv(math.deg(angle), RSNAP[snapI]))
+	applyBase(drag.base * CFrame.fromAxisAngle(Vector3.FromAxis(axis), a))
+end)
+
+local acc = 0
+RunService.Heartbeat:Connect(function(dt)
+	acc += dt
+	if acc < 0.25 then return end
+	acc = 0
+	if selected then
+		if not selected:IsDescendantOf(project) then
+			selectObj(nil)
+		elseif selected:IsA("Model") and not drag then
+			targetPart()
+		end
+	end
+end)
+
+---------------------------------------------------------------- picking
+local function pick3d(pos)
+	if os.clock() - lastHandle < 0.3 then return end
+	local camera = workspace.CurrentCamera
+	local ray = camera:ScreenPointToRay(pos.X, pos.Y)
+	if brushOn then
+		local res = workspace:Raycast(ray.Origin, ray.Direction * 3000)
+		local p
+		if res then p = res.Position elseif ray.Direction.Y < 0 then p = ray.Origin + ray.Direction * (-ray.Origin.Y / ray.Direction.Y) end
+		if p then applyTerrain(p) end
+		return
+	end
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Include
+	rp.FilterDescendantsInstances = {project}
+	local res = workspace:Raycast(ray.Origin, ray.Direction * 3000, rp)
+	if res and res.Instance then selectObj(res.Instance) else selectObj(nil) end
+end
+
+---------------------------------------------------------------- câmera
+local touchSet = {}
+local orbitT = nil
+local rightDown, midDown = false, false
+local mouseDownPos, mouseMoved = nil, 0
+local lastPinch, lastPan = 1, Vector2.zero
+local function cntTouch() local n = 0; for _ in touchSet do n += 1 end return n end
+local function orbit(dx, dy)
+	cam.yaw -= dx * 0.008
+	cam.pitch = math.clamp(cam.pitch - dy * 0.008, -1.5, 0.5)
+end
+local function panBy(dx, dy)
+	local cf = workspace.CurrentCamera.CFrame
+	cam.focus += (-cf.RightVector * dx + cf.UpVector * dy) * cam.dist * 0.0016
+end
+
+UIS.InputBegan:Connect(function(i, gp)
+	if gp then return end
+	local t = i.UserInputType
+	if t == Enum.UserInputType.Touch then
+		touchSet[i] = true
+		if not orbitT then orbitT = i end
+	elseif t == Enum.UserInputType.MouseButton2 then rightDown = true
+	elseif t == Enum.UserInputType.MouseButton3 then midDown = true
+	elseif t == Enum.UserInputType.MouseButton1 then mouseDownPos = i.Position; mouseMoved = 0
+	end
+end)
+UIS.InputEnded:Connect(function(i)
+	local t = i.UserInputType
+	if t == Enum.UserInputType.Touch then
+		touchSet[i] = nil
+		if orbitT == i then orbitT = nil end
+	elseif t == Enum.UserInputType.MouseButton2 then rightDown = false
+	elseif t == Enum.UserInputType.MouseButton3 then midDown = false
+	elseif t == Enum.UserInputType.MouseButton1 then
+		if mouseDownPos and mouseMoved < 6 then pick3d(mouseDownPos) end
+		mouseDownPos = nil
+	end
+end)
+UIS.InputChanged:Connect(function(i, gp)
+	local t = i.UserInputType
+	if t == Enum.UserInputType.Touch then
+		if i == orbitT and cntTouch() == 1 then orbit(i.Delta.X, i.Delta.Y) end
+	elseif t == Enum.UserInputType.MouseMovement then
+		if mouseDownPos then mouseMoved += i.Delta.Magnitude end
+		if rightDown then orbit(i.Delta.X, i.Delta.Y) elseif midDown then panBy(i.Delta.X, i.Delta.Y) end
+	elseif t == Enum.UserInputType.MouseWheel then
+		if not gp then cam.dist = math.clamp(cam.dist * (1 - i.Position.Z * 0.1), 3, 800) end
+	end
+end)
+UIS.TouchTap:Connect(function(pos, gp)
+	if gp or not pos[1] then return end
+	pick3d(pos[1])
+end)
+UIS.TouchPinch:Connect(function(_, scale, _, state, gp)
+	if gp then return end
+	if state == Enum.UserInputState.Begin then lastPinch = 1; return end
+	if scale > 0 then cam.dist = math.clamp(cam.dist * (lastPinch / scale), 3, 800) end
+	lastPinch = scale
+end)
+UIS.TouchPan:Connect(function(_, translation, _, state, gp)
+	if gp then return end
+	if state == Enum.UserInputState.Begin then lastPan = Vector2.zero; return end
+	local d = translation - lastPan
+	lastPan = translation
+	panBy(d.X, d.Y)
+end)
+
+UIS.InputBegan:Connect(function(i, gp)
+	if gp or UIS:GetFocusedTextBox() then return end
+	local ctrl = UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl)
+	if i.KeyCode == Enum.KeyCode.Delete then deleteSel()
+	elseif i.KeyCode == Enum.KeyCode.F then focusSel()
+	elseif ctrl and i.KeyCode == Enum.KeyCode.Z then
+		if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then doRedo() else doUndo() end
+	elseif ctrl and i.KeyCode == Enum.KeyCode.Y then doRedo()
+	elseif ctrl and i.KeyCode == Enum.KeyCode.D then duplicateSel()
+	end
+end)
+
+RunService:BindToRenderStep("StudioLiteCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	local camera = workspace.CurrentCamera
+	if not camera then return end
+	camera.CameraType = Enum.CameraType.Scriptable
+	if not UIS:GetFocusedTextBox() then
+		local yawCF = CFrame.Angles(0, cam.yaw, 0)
+		local mv = Vector3.zero
+		if UIS:IsKeyDown(Enum.KeyCode.W) then mv += Vector3.new(0, 0, -1) end
+		if UIS:IsKeyDown(Enum.KeyCode.S) then mv += Vector3.new(0, 0, 1) end
+		if UIS:IsKeyDown(Enum.KeyCode.A) then mv += Vector3.new(-1, 0, 0) end
+		if UIS:IsKeyDown(Enum.KeyCode.D) then mv += Vector3.new(1, 0, 0) end
+		if UIS:IsKeyDown(Enum.KeyCode.E) then mv += Vector3.new(0, 1, 0) end
+		if UIS:IsKeyDown(Enum.KeyCode.Q) then mv += Vector3.new(0, -1, 0) end
+		if mv.Magnitude > 0 then cam.focus += yawCF * mv.Unit * math.max(cam.dist, 10) * dt end
+	end
+	camera.CFrame = CFrame.new(cam.focus) * CFrame.Angles(0, cam.yaw, 0) * CFrame.Angles(cam.pitch, 0, 0) * CFrame.new(0, 0, cam.dist)
+end)
+
+
+---------------------------------------------------------------- início
+do
+	local t0 = os.clock()
+	while (gui.AbsoluteSize.X < 50 or gui.AbsoluteSize.Y < 50) and os.clock() - t0 < 2 do task.wait() end
+end
+setTool("Select")
+renderExplorer()
+refreshDocs()
+refreshProps()
+layout()
+do
+	local vs = gui.AbsoluteSize
+	if vs.X > vs.Y then openPanel("Props") end
+end
+openPanel("Explorer")
+toast("Studio Lite pronto: toque num objeto ou crie na Toolbox")
+]]></ProtectedString></Properties></Item></Item>
+</roblox>
